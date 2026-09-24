@@ -560,19 +560,18 @@ export class InventoryService {
         );
       }
 
-      // Sync to product if linked
+      // Sync to product if linked. Deliberately NOT called here — moved to
+      // after COMMIT below. InventoryAccountingService.syncInventoryToProduct()
+      // opens its own connection/BEGIN-COMMIT and must never run inside an
+      // already-open transaction (documented on that method; this exact
+      // pattern caused a documented 60-second timeout elsewhere — see FIX 1
+      // in inventoryAccountingService.js's header — this call site was
+      // simply never updated when that fix was made).
       const productCheck = await client.query(
         'SELECT id FROM products WHERE inventory_item_id = $1 AND business_id = $2',
         [itemId, businessId]
       );
-
-      if (productCheck.rows.length > 0) {
-        try {
-          await InventorySyncService.syncInventoryToProduct(itemId, userId);
-        } catch (syncError) {
-          log.warn(`Failed to sync inventory to product:`, syncError);
-        }
-      }
+      const shouldSyncToProduct = productCheck.rows.length > 0;
 
       await auditLogger.logAction({
         businessId,
@@ -589,6 +588,15 @@ export class InventoryService {
       });
 
       await client.query('COMMIT');
+
+      if (shouldSyncToProduct) {
+        try {
+          await InventoryAccountingService.syncInventoryToProduct(itemId, userId);
+        } catch (syncError) {
+          log.warn(`Failed to sync inventory to product:`, syncError);
+        }
+      }
+
       return updatedItem;
     } catch (error) {
       await client.query('ROLLBACK');
@@ -842,14 +850,11 @@ export class InventoryService {
         }
       }
 
-      // Sync to product if it's a purchase or major adjustment
-      if (movementData.movement_type === 'purchase' || movementData.movement_type === 'adjustment') {
-        try {
-          await InventorySyncService.syncInventoryToProduct(movementData.inventory_item_id, userId);
-        } catch (syncError) {
-          log.warn(`Failed to sync inventory to product:`, syncError);
-        }
-      }
+      // Sync to product if it's a purchase or major adjustment. Deliberately
+      // NOT called here — moved to after COMMIT below, same reasoning as
+      // updateItem() above.
+      const shouldSyncToProduct =
+        movementData.movement_type === 'purchase' || movementData.movement_type === 'adjustment';
 
       await auditLogger.logAction({
         businessId,
@@ -867,6 +872,15 @@ export class InventoryService {
       });
 
       await client.query('COMMIT');
+
+      if (shouldSyncToProduct) {
+        try {
+          await InventoryAccountingService.syncInventoryToProduct(movementData.inventory_item_id, userId);
+        } catch (syncError) {
+          log.warn(`Failed to sync inventory to product:`, syncError);
+        }
+      }
+
       return {
         movement,
         new_stock: parseFloat(newStock.rows[0].new_stock),

@@ -217,12 +217,18 @@ export class AccountingService {
 
         const account = accountResult.rows[0];
 
-        // FIXED: journal_entry_lines doesn't have created_by column
+        // FIXED (Migration 1522): journal_entry_lines now carries an
+        // optional wallet_id so sync_wallet_balance_from_journal() no
+        // longer has to guess which wallet an asset-side line belongs to
+        // when multiple wallets share one gl_account_id (confirmed root
+        // cause, Sep 2026 audit Part 2.4). Callers that don't pass
+        // line.wallet_id are unaffected — defaults to NULL, trigger's
+        // legacy fallback still applies to them until Phase 2 ships.
         const lineResult = await client.query(
           `INSERT INTO journal_entry_lines (
             journal_entry_id, business_id, account_id,
-            line_type, amount, description
-          ) VALUES ($1, $2, $3, $4, $5, $6)
+            line_type, amount, description, wallet_id
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7)
           RETURNING *`,
           [
             journalEntry.id,
@@ -230,7 +236,8 @@ export class AccountingService {
             account.id,
             line.line_type,
             line.amount,
-            line.description || ''
+            line.description || '',
+            line.wallet_id || null
           ]
         );
 

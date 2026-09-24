@@ -2,7 +2,7 @@ import { getClient } from '../utils/database.js';
 import { auditLogger } from '../utils/auditLogger.js';
 import { log } from '../utils/logger.js';
 import { AccountingService } from './accountingService.js';
-import { InventorySyncService } from './inventorySyncService.js';
+import { InventoryAccountingService } from './inventoryAccountingService.js';
 
 export class PurchaseOrderService {
   /**
@@ -483,14 +483,6 @@ export class PurchaseOrderService {
         );
       }
 
-      for (const item of items) {
-        try {
-          await InventorySyncService.syncInventoryToProduct(item.inventory_item_id, userId);
-        } catch (syncError) {
-          log.warn(`Failed to sync inventory to product after PO receive:`, syncError);
-        }
-      }
-
       const result = await client.query(
         `UPDATE purchase_orders
          SET status = 'received', updated_at = NOW()
@@ -514,6 +506,22 @@ export class PurchaseOrderService {
       });
 
       await client.query('COMMIT');
+
+      // Sync each received item to its linked product row, if any. Moved to
+      // AFTER commit — InventoryAccountingService.syncInventoryToProduct()
+      // opens its own connection/transaction and must not run inside this
+      // function's transaction (confirmed: this function also holds a
+      // FOR UPDATE lock on the PO row, making the risk worse than the other
+      // two call sites). Best-effort/non-fatal: a receive that succeeded in
+      // accounting/stock terms should not roll back just because
+      // POS-catalog sync failed afterward.
+      for (const item of items) {
+        try {
+          await InventoryAccountingService.syncInventoryToProduct(item.inventory_item_id, userId);
+        } catch (syncError) {
+          log.warn(`Failed to sync inventory to product after PO receive:`, syncError);
+        }
+      }
 
       const completeOrder = await this.getPurchaseOrderById(businessId, orderId);
       return {
@@ -570,13 +578,32 @@ export class PurchaseOrderService {
         throw new Error(`Payment amount (${paymentAmount}) exceeds remaining balance (${remainingBalance})`);
       }
 
+      // vendor_payments.payment_number is NOT NULL with no default — this
+      // INSERT never included it, so payPurchaseOrder() has been throwing
+      // a constraint violation on every call, platform-wide, unconditionally
+      // (confirmed: 0 rows ever existed in vendor_payments before this fix).
+      // Generator mirrors the already-correct, working pattern in
+      // VendorPaymentService.createPayment() — a separate, unused
+      // implementation of the same feature discovered while diagnosing this.
+      const paymentYear = new Date().getFullYear();
+      const paymentMonth = String(new Date().getMonth() + 1).padStart(2, '0');
+      const paymentSeqResult = await client.query(
+        `SELECT COUNT(*) + 1 as seq
+         FROM vendor_payments
+         WHERE business_id = $1
+           AND EXTRACT(YEAR FROM created_at) = $2
+           AND EXTRACT(MONTH FROM created_at) = $3`,
+        [businessId, paymentYear, paymentMonth]
+      );
+      const paymentNumber = `PAY-${paymentYear}-${paymentMonth}-${String(paymentSeqResult.rows[0].seq).padStart(4, '0')}`;
+
       // 3. Create vendor payment FIRST
       const paymentResult = await client.query(
         `INSERT INTO vendor_payments (
           business_id, purchase_order_id, supplier_id,
           payment_date, amount, payment_method, wallet_id,
-          reference_number, notes, created_by
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+          reference_number, payment_number, notes, created_by
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
         RETURNING *`,
         [
           businessId,
@@ -587,6 +614,7 @@ export class PurchaseOrderService {
           paymentData.payment_method,
           paymentData.wallet_id,
           paymentData.reference_number,
+          paymentNumber,
           paymentData.notes || '',
           userId
         ]
@@ -781,18 +809,28 @@ export class PurchaseOrderService {
       );
 
       // Line 2: Credit Payment Account
+      // FIXED (Migration 1522): now carries wallet_id explicitly. This is
+      // the exact line that caused the confirmed cross-wallet corruption
+      // (Part 2.4, v25.0 audit): paymentData.wallet_id was validated to
+      // exist earlier in payPurchaseOrder() but never made it onto the
+      // journal line itself, so the trigger had to guess between wallets
+      // sharing the same gl_account_id — and guessed wrong in a live test.
+      // accounts_payable payments never carry a wallet (there's no real
+      // wallet on the other side of an AP-to-AP transfer), so wallet_id
+      // stays NULL for that method.
       await client.query(
         `INSERT INTO journal_entry_lines (
           business_id, journal_entry_id, account_id,
-          line_type, amount, description
-        ) VALUES ($1, $2, $3, $4, $5, $6)`,
+          line_type, amount, description, wallet_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
         [
           businessId,
           journalEntry.id,
           creditAccountId,
           'credit',
           paymentData.amount,
-          `Payment made for PO ${order.po_number} via ${paymentData.payment_method}`
+          `Payment made for PO ${order.po_number} via ${paymentData.payment_method}`,
+          paymentData.payment_method !== 'accounts_payable' ? (paymentData.wallet_id || null) : null
         ]
       );
 
