@@ -5,95 +5,109 @@ import { log } from '../utils/logger.js';
 /**
  * TAX SERVICE - Core tax calculation logic
  * Uses the verified PostgreSQL calculate_item_tax function
+ *
+ * STEP 3 (v29.0, F-23 / F-53 / F-54 / F-52), all backward compatible:
+ *  - excludeWithholding (default false): when true the 9-argument database
+ *    function (migration 1527b) is used and the result is VAT, never
+ *    withholding. Sales INVOICES pass true (decision D4-A). Every other caller
+ *    keeps today's behaviour because the default is false and the existing
+ *    8-argument function is called exactly as before.
+ *  - client (optional): run on the caller's connection/transaction instead of
+ *    opening a second pool connection (F-52). The caller keeps ownership.
+ *  - a business with no country is an ERROR (TAX_COUNTRY_MISSING), no longer a
+ *    silent 'UG' (F-23). An unknown business is BUSINESS_NOT_FOUND.
+ *  - taxId / taxTypeId now come from the real column tax_type_id (the old code
+ *    read tax.tax_id, which does not exist, so it was always undefined) (F-54).
+ *  - errors carry a stable .code and .status (422) instead of only a message.
+ *
+ * NOT changed here (needs the invoice code, Step 4): getTaxRate still uses the
+ * hardcoded test business; runTestScenarios is a developer helper.
  */
 export class TaxService {
   /**
    * Calculate tax for a single line item
    */
   static async calculateItemTax(params) {
-    const client = await getClient();
-
     const {
       businessId,
-      countryCode,  // ✅ REMOVED DEFAULT - will get from business
+      countryCode,  // optional: taken from the business when omitted
       productCategory,
       amount,
       transactionType = 'sale',
       customerType = 'company',
       isExempt = false,
-      transactionDate
+      transactionDate,
+      excludeWithholding = false,
+      client: sharedClient = null
     } = params;
+
+    const ownsClient = !sharedClient;
+    const client = sharedClient || await getClient();
 
     try {
       // ✅ FIX: Convert transactionDate to date-only string for PostgreSQL function
       const transactionDateForDB = this.parseAsDateOnly(transactionDate);
 
-      // ✅ NEW: Get country from business if not provided
+      // Country: use the one supplied, otherwise the business's own. No silent default.
       let businessCountry = countryCode;
       if (!businessCountry) {
-        try {
-          const businessQuery = await client.query(
-            `SELECT
-              b.country_code,
-              tc.country_name,
-              b.currency,
-              b.name as business_name
+        const businessQuery = await client.query(
+          `SELECT b.country_code, b.currency, b.name as business_name
              FROM businesses b
-             LEFT JOIN tax_countries tc ON b.country_code = tc.country_code
-             WHERE b.id = $1`,
-            [businessId]
-          );
+            WHERE b.id = $1`,
+          [businessId]
+        );
 
-          if (businessQuery.rows.length === 0) {
-            throw new Error(`Business not found: ${businessId}`);
-          }
-
-          const business = businessQuery.rows[0];
-          businessCountry = business.country_code || 'UG';
-
-          log.debug('Retrieved country from business', {
-            businessId,
-            country: businessCountry,
-            businessName: business.business_name,
-            currency: business.currency
+        if (businessQuery.rows.length === 0) {
+          throw Object.assign(new Error(`Business not found: ${businessId}`), {
+            code: 'BUSINESS_NOT_FOUND', status: 422
           });
-
-        } catch (error) {
-          log.warn('Failed to get business country, defaulting to UG', {
-            businessId,
-            error: error.message
-          });
-          businessCountry = 'UG';
         }
+
+        const business = businessQuery.rows[0];
+        if (!business.country_code) {
+          throw Object.assign(
+            new Error(`Business ${businessId} has no country set; tax cannot be calculated`),
+            { code: 'TAX_COUNTRY_MISSING', status: 422 }
+          );
+        }
+        businessCountry = business.country_code;
+
+        log.debug('Retrieved country from business', {
+          businessId,
+          country: businessCountry,
+          businessName: business.business_name,
+          currency: business.currency
+        });
       }
 
-      // FIXED: Don't specify column definitions for functions with OUT parameters
-      const query = `
-        SELECT * FROM calculate_item_tax(
-          $1, $2, $3, $4, $5, $6, $7, $8
-        );
-      `;
-
-      const values = [
+      // Existing callers: the original 8-argument call, byte-for-byte the same behaviour.
+      // VAT-only callers: the 9-argument form from migration 1527b.
+      const baseValues = [
         businessId,
-        businessCountry,  // ✅ FIXED: Use businessCountry (dynamic)
+        businessCountry,
         productCategory,
         parseFloat(amount),
         transactionType,
         customerType,
         isExempt,
-        transactionDateForDB  // ✅ FIXED: Use date-only string
+        transactionDateForDB
       ];
+
+      const query = excludeWithholding
+        ? `SELECT * FROM calculate_item_tax($1, $2, $3, $4, $5, $6, $7, $8, true)`
+        : `SELECT * FROM calculate_item_tax($1, $2, $3, $4, $5, $6, $7, $8)`;
 
       log.debug('Calculating tax for item', {
         businessId,
         country: businessCountry,
         productCategory,
         amount,
+        excludeWithholding,
         transactionDate: transactionDateForDB
       });
 
-      const result = await client.query(query, values);
+      const result = await client.query(query, baseValues);
 
       if (result.rows.length === 0) {
         throw new Error('No tax result returned from database');
@@ -110,7 +124,8 @@ export class TaxService {
       });
 
       return {
-        taxId: tax.tax_id,
+        taxId: tax.tax_type_id,        // FIXED: was tax.tax_id (no such column)
+        taxTypeId: tax.tax_type_id,
         taxCode: tax.tax_type_code,
         taxName: tax.tax_type_name,
         taxRate: parseFloat(tax.tax_rate),
@@ -133,6 +148,7 @@ export class TaxService {
           amount: parseFloat(amount),
           customerType,
           isExempt,
+          excludeWithholding,
 
           // ✅ ADDED BUSINESS LOGIC FIELDS:
           businessId: businessId,
@@ -158,9 +174,19 @@ export class TaxService {
         productCategory,
         amount
       });
-      throw new Error(`Tax calculation failed: ${error.message}`);
+
+      const code =
+        (error.code && /^[A-Z_]+$/.test(error.code)) ? error.code
+        : /TAX_RATE_GAP/.test(error.message) ? 'TAX_RATE_GAP'
+        : 'TAX_CALCULATION_FAILED';
+
+      const wrapped = new Error(`Tax calculation failed: ${error.message}`);
+      wrapped.code = code;
+      wrapped.status = 422;
+      wrapped.cause = error;
+      throw wrapped;
     } finally {
-      client.release();
+      if (ownsClient) client.release();
     }
   }
 
@@ -203,8 +229,12 @@ export class TaxService {
 
   /**
    * Calculate tax for multiple line items (invoice)
+   *
+   * options.client             run every line on the caller's connection
+   * options.excludeWithholding VAT only for every line (an item may override
+   *                            with its own item.excludeWithholding)
    */
-  static async calculateInvoiceTax(lineItems, businessId, countryCode) {
+  static async calculateInvoiceTax(lineItems, businessId, countryCode, options = {}) {
     const calculations = [];
     let totalTaxableAmount = 0;
     let totalTaxAmount = 0;
@@ -228,7 +258,9 @@ export class TaxService {
           transactionType: item.transactionType || 'sale',
           customerType: item.customerType || 'company',
           isExempt: item.isExempt || false,
-          transactionDate: item.transactionDate
+          transactionDate: item.transactionDate,
+          excludeWithholding: item.excludeWithholding ?? options.excludeWithholding ?? false,
+          client: options.client || null
         });
 
         calculations.push(tax);
@@ -262,7 +294,11 @@ export class TaxService {
 
       } catch (error) {
         log.error(`Failed to calculate tax for line item ${index + 1}:`, error);
-        throw new Error(`Line item ${index + 1}: ${error.message}`);
+        const wrapped = new Error(`Line item ${index + 1}: ${error.message}`);
+        wrapped.code = error.code || 'TAX_CALCULATION_FAILED';
+        wrapped.status = error.status || 422;
+        wrapped.cause = error;
+        throw wrapped;
       }
     }
 
@@ -291,6 +327,9 @@ export class TaxService {
     const client = await getClient();
 
     try {
+      // FIXED (v29.0): a JavaScript "//" comment used to sit inside this SQL
+      // string, which PostgreSQL rejects (syntax error), so this method and
+      // getTaxConfiguration() could never run. 'isWithholding' stays removed.
       const query = `
         SELECT
           pc.category_code,
@@ -305,7 +344,6 @@ export class TaxService {
                 'taxName', tt.tax_name,
                 'priority', ctm.priority,
                 'isActive', ctm.is_active
-                // ❌ REMOVED: 'isWithholding', tt.is_withholding
               )
             ) FILTER (WHERE tt.id IS NOT NULL),
             '[]'::json
