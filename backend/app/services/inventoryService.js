@@ -823,7 +823,8 @@ export class InventoryService {
               inventory_item_id: movementData.inventory_item_id,
               quantity: quantity,
               unit_cost: unitCost,
-              payment_method: movementData.payment_method || 'accounts_payable'
+              payment_method: movementData.payment_method || 'accounts_payable',
+              wallet_id: movementData.wallet_id || null          // NEW
             },
             userId,
             client

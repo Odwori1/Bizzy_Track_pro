@@ -115,15 +115,28 @@ export class InventoryAccountingService {
       // validation for cash/mobile_money — the actual wallet balance is
       // managed by the accounting system's journal entries, not by locking
       // the wallet row here.
+      //
+      // WALLET RESOLUTION (v23.0): when the caller supplies an explicit
+      // wallet_id, look the wallet up by id + business_id so we target the
+      // exact wallet the user selected. Only fall back to the old
+      // (business_id, wallet_type) lookup when wallet_id is absent, since
+      // that query is ambiguous when a business has multiple wallets of the
+      // same type.
       // ========================================================================
       let walletWarning = null;
 
       if (['cash', 'bank', 'mobile_money'].includes(purchaseData.payment_method)) {
-        const walletResult = await client.query(
-          `SELECT id, current_balance FROM money_wallets
-           WHERE business_id = $1 AND wallet_type = $2`,
-          [purchaseData.business_id, purchaseData.payment_method]
-        );
+        const walletResult = purchaseData.wallet_id
+          ? await client.query(
+              `SELECT id, current_balance FROM money_wallets
+               WHERE id = $1 AND business_id = $2`,
+              [purchaseData.wallet_id, purchaseData.business_id]
+            )
+          : await client.query(
+              `SELECT id, current_balance FROM money_wallets
+               WHERE business_id = $1 AND wallet_type = $2`,
+              [purchaseData.business_id, purchaseData.payment_method]
+            );
 
         if (walletResult.rows.length > 0) {
           const wallet = walletResult.rows[0];
@@ -171,7 +184,8 @@ export class InventoryAccountingService {
           inventory_item_id: purchaseData.inventory_item_id,
           quantity: purchaseData.quantity,
           unit_cost: purchaseData.unit_cost,
-          payment_method: purchaseData.payment_method
+          payment_method: purchaseData.payment_method,
+          wallet_id: purchaseData.wallet_id ?? null          // NEW
         },
         userId,
         client

@@ -53,6 +53,10 @@ export const createInvoiceSchema = Joi.object({
       'number.max': 'Tax rate cannot exceed 100'
     }),
   discount_amount: Joi.number().min(0).optional().default(0),
+  // Step 4a: these used to be stripped by the schema, so promo codes never reached the service.
+  // pre_approved is deliberately NOT accepted from clients.
+  promo_code: Joi.string().trim().max(50).optional(),
+  apply_discounts: Joi.boolean().optional(),
   notes: Joi.string().allow('').optional(),
   terms: Joi.string().allow('').optional(),
 

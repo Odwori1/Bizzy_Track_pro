@@ -29,7 +29,7 @@ export const invoiceController = {
         terms: req.body.terms,
         // Discount related fields - CRITICAL for promo code functionality
         promo_code: req.body.promo_code,           // This must be explicitly passed
-        pre_approved: req.body.pre_approved || false,
+        pre_approved: false, // never accepted from the client (Step 4a)
         apply_discounts: req.body.apply_discounts !== false
       };
 
@@ -108,6 +108,15 @@ export const invoiceController = {
         stack: error.stack,
         businessId: req.user?.businessId
       });
+
+      // Step 4a: named errors (InvoiceError, tax errors) carry their own status and code
+      if (error.status && error.code) {
+        return res.status(error.status).json({
+          success: false,
+          error: error.message,
+          code: error.code
+        });
+      }
 
       // ✅ ENHANCED: Provide specific error messages for tax calculation failures
       let errorMessage = error.message;

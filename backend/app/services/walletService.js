@@ -310,6 +310,12 @@ export class WalletService {
    * (AFTER INSERT ON journal_entry_lines) picks up the wallet-side line automatically
    * and creates the wallet_transactions row + balance update itself, so there is only
    * ever one source of truth.
+   *
+   * FIXED (Migration 1525): both lines now carry an explicit wallet_id. The wallet
+   * is already in hand (wallet.id), so this is passed directly instead of relying on
+   * the trigger to disambiguate by account_code. Without this, any adjustment against
+   * a wallet whose GL account is shared with another wallet (e.g. two cash wallets
+   * both mapping to 1110) throws AMBIGUOUS_WALLET at journal-entry time.
    */
   static async recordTransaction(businessId, transactionData, userId) {
     const client = await getClient();
@@ -375,14 +381,17 @@ export class WalletService {
 
       // income  → wallet debit, contra credit
       // expense → wallet credit, contra debit
+      //
+      // wallet_id is passed explicitly on the wallet-side line so the trigger
+      // does not need to disambiguate by account_code alone (Migration 1525).
       const lines = transaction_type === 'income'
         ? [
-            { account_code: walletAccountCode, description, amount: numericAmount, line_type: 'debit' },
+            { account_code: walletAccountCode, description, amount: numericAmount, line_type: 'debit', wallet_id: wallet.id },
             { account_code: category.account_code, description, amount: numericAmount, line_type: 'credit' }
           ]
         : [
             { account_code: category.account_code, description, amount: numericAmount, line_type: 'debit' },
-            { account_code: walletAccountCode, description, amount: numericAmount, line_type: 'credit' }
+            { account_code: walletAccountCode, description, amount: numericAmount, line_type: 'credit', wallet_id: wallet.id }
           ];
 
       const journalEntry = await AccountingService.createJournalEntry(
@@ -444,6 +453,12 @@ export class WalletService {
    * lets trg_sync_wallet_on_journal_entry create both wallet_transactions rows and
    * update both balances — reference_type 'wallet_transfer' is already specially
    * labeled by the trigger.
+   *
+   * FIXED (Migration 1525): both legs now carry an explicit wallet_id (the exact
+   * toWallet.id / fromWallet.id already fetched above). Without this, any transfer
+   * between two wallets that share a GL account (e.g. two cash wallets both mapping
+   * to 1110) throws AMBIGUOUS_WALLET because the trigger cannot tell which wallet
+   * each line belongs to from account_code alone.
    */
   static async transferBetweenWallets(businessId, transferData, userId) {
     const client = await getClient();
@@ -495,13 +510,15 @@ export class WalletService {
               account_code: toWallet.account_code,
               description: `Transfer from ${fromWallet.name}: ${transferDescription}`,
               amount: numericAmount,
-              line_type: 'debit'
+              line_type: 'debit',
+              wallet_id: toWallet.id          // NEW — Migration 1525
             },
             {
               account_code: fromWallet.account_code,
               description: `Transfer to ${toWallet.name}: ${transferDescription}`,
               amount: numericAmount,
-              line_type: 'credit'
+              line_type: 'credit',
+              wallet_id: fromWallet.id        // NEW — Migration 1525
             }
           ]
         },

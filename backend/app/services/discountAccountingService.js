@@ -129,6 +129,40 @@ export class DiscountAccountingService {
     }
 
     /**
+     * Get Accounts Receivable account ID (usually 1200 - Accounts Receivable).
+     *
+     * Used by discount journal entries: a discount reduces the amount the
+     * customer owes, so the correct counterpart to the discount debit is a
+     * credit to AR — not a debit to Revenue. AR is a core account and should
+     * always exist for a business, so unlike getDiscountAccountId() this
+     * helper deliberately does NOT auto-create; a missing AR account means
+     * the business's chart of accounts is broken and should be fixed there.
+     */
+    static async getAccountsReceivableAccountId(businessId) {
+        const client = await getClient();
+
+        try {
+            const result = await client.query(
+                `SELECT id FROM chart_of_accounts
+                 WHERE business_id = $1 AND account_code = '1200' AND is_active = true`,
+                [businessId]
+            );
+
+            if (result.rows.length === 0) {
+                throw new Error('Accounts Receivable account (1200) not found for business');
+            }
+
+            return result.rows[0].id;
+
+        } catch (error) {
+            log.error('Error getting Accounts Receivable account ID', { error: error.message });
+            throw error;
+        } finally {
+            client.release();
+        }
+    }
+
+    /**
      * =====================================================
      * SECTION 2: JOURNAL ENTRY CREATION
      * =====================================================
@@ -167,7 +201,9 @@ export class DiscountAccountingService {
     /**
      * Create journal entry for a single discount
      * PATCH 1: POS guard added - skips POS transactions (handled by trigger)
-     * PATCH 3: Revenue line changed from 'credit' to 'debit'
+     * FIXED: Discount entry is now Debit Discount Account / Credit AR (was
+     *        previously two debits, which both misclassified the counterparty
+     *        as Revenue and produced an unbalanced entry).
      */
     static async createDiscountJournalEntry(transaction, discountInfo, userId) {
         // ── PATCH 1: POS GUARD ──────────────────────────────────────────────────────────────
@@ -200,7 +236,7 @@ export class DiscountAccountingService {
             // Get appropriate discount account based on discount type
             const accountCode = this.getDiscountAccountByType(discountInfo.rule_type);
             const discountAccountId = await this.getDiscountAccountId(businessId, accountCode);
-            const revenueAccountId = await this.getRevenueAccountId(businessId);
+            const arAccountId = await this.getAccountsReceivableAccountId(businessId);   // CHANGED — was getRevenueAccountId()
 
             // Generate journal reference number
             const referenceNumber = await this._generateJournalReferenceNumber(businessId);
@@ -228,26 +264,27 @@ export class DiscountAccountingService {
 
             const journalId = journalResult.rows[0].id;
 
-            // ── PATCH 3: Revenue line is DEBIT (reduces revenue) not CREDIT ─────────
-            // A discount reduces revenue. To reduce a credit-normal account (revenue),
-            // you DEBIT it. The original code had 'credit' here which INCREASED revenue.
+            // ── FIXED: Debit discount account, Credit Accounts Receivable ──────────
+            // A discount reduces what the customer owes, so the counterparty is AR.
+            // The prior version had two debits (discount + revenue), which both
+            // misclassified the counterparty and left the entry unbalanced.
             await client.query(
                 `INSERT INTO journal_entry_lines (
                     business_id, journal_entry_id, account_id, line_type, amount, description, created_at
                 ) VALUES
                     ($1, $2, $3, 'debit', $4, $5, NOW()),
-                    ($1, $2, $6, 'debit', $4, $7, NOW())`,
+                    ($1, $2, $6, 'credit', $4, $7, NOW())`,
                 [
                     businessId,
                     journalId,
                     discountAccountId,
                     discountInfo.discount_amount,
                     `${discountInfo.rule_type} discount`,
-                    revenueAccountId,
-                    `Revenue reduction from ${discountInfo.rule_type} discount`
+                    arAccountId,
+                    `Reduction in AR from ${discountInfo.rule_type} discount`
                 ]
             );
-            // ── END PATCH 3 ──────────────────────────────────────────────────────────
+            // ── END FIXED ──────────────────────────────────────────────────────────
 
             // Link allocation to journal entry if allocation exists
             if (discountInfo.allocation_id) {
@@ -291,7 +328,7 @@ export class DiscountAccountingService {
                 account_code: accountCode,
                 lines: [
                     { account_id: discountAccountId, line_type: 'debit', amount: discountInfo.discount_amount },
-                    { account_id: revenueAccountId, line_type: 'debit', amount: discountInfo.discount_amount }
+                    { account_id: arAccountId, line_type: 'credit', amount: discountInfo.discount_amount }
                 ]
             };
 
@@ -307,7 +344,8 @@ export class DiscountAccountingService {
     /**
      * Create journal entry for multiple discounts (stacked)
      * PATCH 2: POS guard added - skips POS transactions (handled by trigger)
-     * PATCH 3: Revenue line changed from 'credit' to 'debit'
+     * FIXED: Final counterparty line is now a single Credit to AR (was a debit
+     *        to Revenue, which was both the wrong account and unbalanced).
      */
     static async createBulkDiscountJournalEntries(transaction, discounts, userId) {
         // ── PATCH 2: POS GUARD ──────────────────────────────────────────────────────────────
@@ -332,7 +370,7 @@ export class DiscountAccountingService {
             await client.query('BEGIN');
 
             const businessId = transaction.business_id;
-            const revenueAccountId = await this.getRevenueAccountId(businessId);
+            const arAccountId = await this.getAccountsReceivableAccountId(businessId);   // CHANGED — was getRevenueAccountId()
 
             // Group discounts by account code
             const discountsByAccount = {};
@@ -408,22 +446,22 @@ export class DiscountAccountingService {
                 }
             }
 
-            // ── PATCH 3: Revenue line is DEBIT for non-POS flows ────────────────────
-            // Changed from 'credit' to 'debit'.
-            // A discount reduces revenue — debit a revenue account to reduce it.
+            // ── FIXED: single credit to Accounts Receivable for the full total ─────
+            // Previously this was a debit to Revenue, which both misclassified the
+            // counterparty and produced a 2-debit/0-credit unbalanced entry.
             await client.query(
                 `INSERT INTO journal_entry_lines (
                     business_id, journal_entry_id, account_id, line_type, amount, description, created_at
-                ) VALUES ($1, $2, $3, 'debit', $4, $5, NOW())`,
+                ) VALUES ($1, $2, $3, 'credit', $4, $5, NOW())`,
                 [
                     businessId,
                     journalId,
-                    revenueAccountId,
+                    arAccountId,
                     totalDiscount,
-                    `Revenue reduction from ${discounts.length} discounts`
+                    `Reduction in AR from ${discounts.length} discounts`
                 ]
             );
-            // ── END PATCH 3 ──────────────────────────────────────────────────────────
+            // ── END FIXED ──────────────────────────────────────────────────────────
 
             await auditLogger.logAction({
                 businessId,
@@ -469,6 +507,13 @@ export class DiscountAccountingService {
 
     /**
      * Create reversing journal entry for voided discount
+     *
+     * NOTE: no change required for the AR fix. This method reads back the
+     * original entry's actual lines and swaps debit ↔ credit per line, so
+     * once the base entry is a correct one-debit/one-credit pair (discount
+     * debit + AR credit), the reversal is automatically a correct pair too
+     * (discount credit + AR debit). It was never the bug — it was faithfully
+     * reversing an already-broken entry.
      */
     static async createVoidJournalEntry(allocation, reason, userId) {
         const client = await getClient();
