@@ -13,7 +13,8 @@
 //   businessId        a business that has accounts 1200, 2120 and 4100 active
 //   userId            any existing users.id (written to created_by, then rolled back)
 //   closedPeriodDate  optional YYYY-MM-DD inside a CLOSED accounting period of
-//                     that business; enables the PERIOD_LOCKED test
+//                     that business; if omitted, a CLOSED period is created
+//                     inside the rolled-back transaction and used for the test
 import crypto from 'node:crypto';
 import dotenv from 'dotenv';
 dotenv.config();
@@ -154,11 +155,20 @@ async function main() {
       await AccountingService.createJournalEntry({ ...dup }, userId, client);
     }, { passthrough: true });
 
-    if (closedDate) {
-      await expectError('closed period rejected', 'PERIOD_LOCKED',
-        () => AccountingService.createJournalEntry(entry([D('1200', 5), C('4100', 5)], { journal_date: closedDate }), userId, client));
-    } else {
-      console.log('SKIP  closed-period test (pass a date inside a CLOSED period as the 3rd argument)');
+    // closed period: use the date passed in, or build a CLOSED period inside this rolled-back transaction
+    {
+      let lockDate = closedDate;
+      await expectError('closed period rejected', 'PERIOD_LOCKED', async () => {
+        if (!lockDate) {
+          lockDate = '2020-01-15';
+          await client.query(
+            `INSERT INTO accounting_periods (business_id, period_name, period_type, start_date, end_date, status)
+             VALUES ($1, 'STEP1-CHECK closed period', 'MONTHLY', '2020-01-01', '2020-01-31', 'CLOSED')`,
+            [businessId]);
+        }
+        await AccountingService.createJournalEntry(
+          entry([D('1200', 5), C('4100', 5)], { journal_date: lockDate }), userId, client);
+      });
     }
   } finally {
     await client.query('ROLLBACK').catch(() => {});
