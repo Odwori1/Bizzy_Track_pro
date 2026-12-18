@@ -118,7 +118,7 @@ async function main() {
                  FROM discount_allocation_lines l
                  JOIN discount_allocations a ON a.id = l.allocation_id
                 WHERE a.invoice_id = $1
-                  AND NOT EXISTS (SELECT 1 FROM invoice_line_items i WHERE i.id = l.line_item_id)`, [inv.id]);
+                  AND NOT EXISTS (SELECT 1 FROM invoice_line_items i WHERE i.id = l.invoice_line_item_id)`, [inv.id]);
             const total = await client.query(
               `SELECT count(*) AS n FROM discount_allocation_lines l JOIN discount_allocations a ON a.id = l.allocation_id WHERE a.invoice_id = $1`, [inv.id]);
             await client.query('RELEASE SAVEPOINT a');
