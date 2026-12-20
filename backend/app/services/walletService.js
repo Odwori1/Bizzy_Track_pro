@@ -20,7 +20,7 @@ const ADJUSTMENT_CATEGORY_MAP = {
 // credit_card is a liability by nature and cannot sync correctly through the current
 // asset-only trg_sync_wallet_on_journal_entry check; tithe is out of scope pending
 // the separate giving/zakat/sadaqah system.
-const WALLET_TYPE_ACCOUNT_MAP = {
+export const WALLET_TYPE_ACCOUNT_MAP = {
   cash:           '1110',
   cash_drawer:    '1110',
   petty_cash:     '1110',
@@ -32,7 +32,98 @@ const WALLET_TYPE_ACCOUNT_MAP = {
   digital_wallet: '1130'
 };
 
+// Payment method -> the ledger accounts a wallet must sit on to take that payment (D9, strict).
+// 'other' is deliberately absent: it has no automatic account and always needs an explicit wallet.
+export const PAYMENT_METHOD_ACCOUNTS = {
+  cash:          ['1110'],
+  bank_transfer: ['1120'],
+  cheque:        ['1120'],
+  mobile_money:  ['1130'],
+  credit_card:   ['1120', '1130']
+};
+
+/**
+ * Named, HTTP-mappable wallet error (code + status), like InvoiceError and AccountingError.
+ */
+export class WalletError extends Error {
+  constructor(code, message, status = 422) {
+    super(message);
+    this.name = 'WalletError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
 export class WalletService {
+  // STEP5B-APPLIED (walletService)
+  /**
+   * Decide which wallet takes (or pays) money for a payment method (Step 5b, D9).
+   * Runs on the caller's client; never opens a connection of its own.
+   *
+   *  - an explicit walletId must belong to the business, be active, sit on a ledger account, and
+   *    that account must be one the method allows (any of the three cash-type accounts for 'other')
+   *  - no walletId: exactly one active wallet on the allowed account(s) is used; none gives
+   *    NO_WALLET_FOR_METHOD; several give AMBIGUOUS_WALLET (the caller must choose)
+   *  - 'other' always needs an explicit wallet
+   * Returns { wallet_id, wallet_name, account_code }.
+   */
+  static async resolvePaymentWallet(client, businessId, paymentMethod, walletId = null) {
+    const methodAccounts = PAYMENT_METHOD_ACCOUNTS[paymentMethod];
+    if (!methodAccounts && paymentMethod !== 'other') {
+      throw new WalletError('UNSUPPORTED_PAYMENT_METHOD', `Unsupported payment method: ${paymentMethod}`, 422);
+    }
+    const allowed = methodAccounts || [...new Set(Object.values(WALLET_TYPE_ACCOUNT_MAP))];
+
+    if (walletId) {
+      const found = await client.query(
+        `SELECT w.id, w.name, w.is_active, ca.account_code
+           FROM money_wallets w
+           LEFT JOIN chart_of_accounts ca ON ca.id = w.gl_account_id AND ca.business_id = w.business_id
+          WHERE w.id = $1 AND w.business_id = $2`,
+        [walletId, businessId]
+      );
+      const wallet = found.rows[0];
+      if (!wallet) throw new WalletError('WALLET_NOT_FOUND', `Wallet not found for this business: ${walletId}`, 404);
+      if (!wallet.is_active) throw new WalletError('WALLET_INACTIVE', `Wallet "${wallet.name}" is not active`, 422);
+      if (!wallet.account_code) {
+        throw new WalletError('WALLET_NOT_LINKED', `Wallet "${wallet.name}" is not linked to a chart-of-accounts entry`, 422);
+      }
+      if (!allowed.includes(wallet.account_code)) {
+        throw new WalletError(
+          'WALLET_METHOD_MISMATCH',
+          `Wallet "${wallet.name}" (account ${wallet.account_code}) cannot take a ${paymentMethod} payment; allowed accounts: ${allowed.join(', ')}`,
+          422
+        );
+      }
+      return { wallet_id: wallet.id, wallet_name: wallet.name, account_code: wallet.account_code };
+    }
+
+    if (!methodAccounts) {
+      throw new WalletError('WALLET_REQUIRED', `A payment method of "${paymentMethod}" needs an explicit wallet_id`, 422);
+    }
+
+    const candidates = await client.query(
+      `SELECT w.id, w.name, ca.account_code
+         FROM money_wallets w
+         JOIN chart_of_accounts ca ON ca.id = w.gl_account_id AND ca.business_id = w.business_id
+        WHERE w.business_id = $1 AND w.is_active AND ca.account_code = ANY($2::text[])
+        ORDER BY ca.account_code, w.name`,
+      [businessId, allowed]
+    );
+    if (candidates.rows.length === 0) {
+      throw new WalletError('NO_WALLET_FOR_METHOD', `No active wallet can take a ${paymentMethod} payment (accounts ${allowed.join(', ')})`, 422);
+    }
+    if (candidates.rows.length > 1) {
+      throw new WalletError(
+        'AMBIGUOUS_WALLET',
+        `More than one active wallet can take a ${paymentMethod} payment (${candidates.rows.map((r) => r.name).join(', ')}); choose one with wallet_id`,
+        422
+      );
+    }
+    const only = candidates.rows[0];
+    return { wallet_id: only.id, wallet_name: only.name, account_code: only.account_code };
+  }
+
   /**
    * Get wallet by ID
    */

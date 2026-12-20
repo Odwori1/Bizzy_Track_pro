@@ -4,7 +4,7 @@ import { auditLogger } from '../utils/auditLogger.js';
 import { TaxService } from './taxService.js';
 import { DiscountRuleEngine } from './discountRuleEngine.js';
 import { DiscountSettingsService } from './discountSettingsService.js';
-import { EarlyPaymentService } from './earlyPaymentService.js';
+import { WalletService } from './walletService.js';
 import { UUIDService } from './uuidService.js';
 import { AccountingService } from './accountingService.js';
 import { DiscountAccountingService } from './discountAccountingService.js';
@@ -1081,213 +1081,265 @@ export const invoiceService = {
     }
   },
 
-  async recordPayment(invoiceId, paymentData, userId, businessId) {
-    const client = await getClient();
+  // STEP5B-APPLIED
+  /**
+   * Record a payment against an invoice (Step 5b).
+   *
+   *   Dr <wallet's own ledger account>   amount   (with wallet_id)
+   *   Cr 1200 Accounts Receivable        amount
+   *   reference_type invoice_payment, reference_id the payment's id
+   *
+   *  - one invoice_payments row per payment; amount_paid is the SUM of recorded payments
+   *  - status is derived: partially_paid, then paid when the balance reaches zero
+   *  - a draft invoice is issued first (the accrual entry), in the same transaction
+   *  - idempotency_key: a retry with the same key and amount returns the original result and
+   *    records nothing new; the same key with a different invoice or amount is refused
+   *  - refused: overpayment, no balance, a cancelled invoice, a future payment date, a payment
+   *    dated before the invoice, a wallet that does not fit the method, an ambiguous wallet
+   *  - optional 5th argument sharedClient: run inside the caller's transaction (all-or-nothing
+   *    through a savepoint called record_payment)
+   */
+  async recordPayment(invoiceId, paymentData, userId, businessId, sharedClient = null) {
+    const ownsTransaction = !sharedClient;
+    const client = ownsTransaction ? await getClient() : sharedClient;
+    let finished = false;
+
     try {
-      await client.query('BEGIN');
+      if (ownsTransaction) await client.query('BEGIN');
+      else await client.query('SAVEPOINT record_payment');
 
-      const currentInvoice = await this.getInvoiceById(invoiceId, businessId, client);
-      if (!currentInvoice) {
-        throw new Error('Invoice not found');
+      // ---- input rules that need no database
+      const method = paymentData?.payment_method;
+      const amount = centsFromDecimal(String(paymentData?.amount ?? ''), 'payment amount');
+      if (amount <= 0n) {
+        throw new InvoiceError('INVALID_PAYMENT', 'Payment amount must be greater than 0', 400);
       }
 
-      // ================ EARLY PAYMENT DISCOUNT CHECK ================
-      let earlyPaymentDiscount = 0;
-      let earlyPaymentResult = null;
+      // ---- lock the invoice
+      const found = await client.query(
+        `SELECT * FROM invoices WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+        [invoiceId, businessId]
+      );
+      if (found.rows.length === 0) {
+        throw new InvoiceError('INVOICE_NOT_FOUND', `Invoice not found: ${invoiceId}`, 404);
+      }
+      let invoice = found.rows[0];
 
-      // Check if invoice has early payment terms and payment is before due date
-      if (currentInvoice.payment_terms_id && paymentData.payment_date) {
-        try {
-          const isEligible = await EarlyPaymentService.isEligible(
-            currentInvoice.id,
-            paymentData.payment_date,
-            businessId
-          );
-
-          if (isEligible) {
-            earlyPaymentResult = await EarlyPaymentService.calculateEarlyPaymentDiscount(
-              currentInvoice.id,
-              paymentData.payment_date,
-              businessId
+      // ---- idempotent retry (checked first: a retry of a payment that settled the invoice must not be refused)
+      const idempotencyKey = paymentData.idempotency_key || null;
+      if (idempotencyKey) {
+        const existing = (await client.query(
+          `SELECT id, invoice_id, amount::text AS amount, payment_method, wallet_id, journal_entry_id, payment_date
+             FROM invoice_payments WHERE business_id = $1 AND idempotency_key = $2`,
+          [businessId, idempotencyKey]
+        )).rows[0];
+        if (existing) {
+          if (existing.invoice_id !== invoice.id || centsFromDecimal(existing.amount, 'payment amount') !== amount) {
+            throw new InvoiceError(
+              'IDEMPOTENCY_KEY_REUSED',
+              'This idempotency_key was already used for a different payment',
+              409
             );
-
-            if (earlyPaymentResult.eligible && earlyPaymentResult.discountAmount > 0) {
-              earlyPaymentDiscount = earlyPaymentResult.discountAmount;
-
-              // Create journal entry for early payment discount
-              await EarlyPaymentService.createEarlyPaymentJournalEntry(
-                currentInvoice,
-                earlyPaymentResult.discountAmount,
-                userId
-              );
-
-              log.info('Early payment discount applied', {
-                invoiceId: currentInvoice.id,
-                invoiceNumber: currentInvoice.invoice_number,
-                discountAmount: earlyPaymentDiscount,
-                paymentDate: paymentData.payment_date,
-                dueDate: currentInvoice.due_date
-              });
-            }
           }
-        } catch (earlyPaymentError) {
-          log.error('Early payment discount calculation failed', {
-            error: earlyPaymentError.message,
-            invoiceId: currentInvoice.id
-          });
-          // Continue without early payment discount
+          if (ownsTransaction) await client.query('COMMIT');
+          else await client.query('RELEASE SAVEPOINT record_payment');
+          finished = true;
+          const current = await this.getInvoiceById(invoice.id, businessId, client);
+          return { ...current, payment: existing, early_payment_discount: 0, idempotent_replay: true };
         }
       }
 
-      const paymentAmount = parseFloat(paymentData.amount);
-      const newAmountPaid = (parseFloat(currentInvoice.amount_paid) || 0) + paymentAmount;
-      let balanceDue = parseFloat(currentInvoice.total_amount) - newAmountPaid;
-
-      // If early payment discount was applied, adjust the balance due
-      if (earlyPaymentDiscount > 0) {
-        balanceDue -= earlyPaymentDiscount;
+      if (invoice.status === 'cancelled' || invoice.cancelled_at) {
+        throw new InvoiceError('INVOICE_CANCELLED', `Invoice ${invoice.invoice_number} is cancelled and cannot take a payment`, 409);
       }
 
-      let newStatus = currentInvoice.status;
-      if (balanceDue <= 0) {
-        newStatus = 'paid';
-      } else if (newAmountPaid > 0 && currentInvoice.status === 'draft') {
-        newStatus = 'sent';
+      // ---- which wallet takes the money
+      const wallet = await WalletService.resolvePaymentWallet(client, businessId, method, paymentData.wallet_id || null);
+
+      // ---- payment date: business-local calendar date, never in the future, never before the invoice
+      const tz = (await client.query(
+        `SELECT to_char(CURRENT_DATE, 'YYYY-MM-DD') AS db_today, COALESCE(timezone, 'UTC') AS tz FROM businesses WHERE id = $1`,
+        [businessId]
+      )).rows[0];
+      const rawDate = paymentData.payment_date;
+      let paidAtIso;
+      let payDate;
+      if (typeof rawDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawDate.trim())) {
+        payDate = rawDate.trim();
+        paidAtIso = `${payDate}T12:00:00.000Z`;
+      } else {
+        const parsed = rawDate ? new Date(rawDate) : new Date();
+        if (Number.isNaN(parsed.getTime())) {
+          throw new InvoiceError('INVALID_PAYMENT', 'payment_date is not a valid date', 400);
+        }
+        paidAtIso = parsed.toISOString();
+        payDate = (await client.query(
+          `SELECT to_char($1::timestamptz AT TIME ZONE $2, 'YYYY-MM-DD') AS d`,
+          [paidAtIso, tz.tz]
+        )).rows[0].d;
+      }
+      if (payDate > tz.db_today) {
+        throw new InvoiceError('PAYMENT_DATE_IN_FUTURE', `Payment date ${payDate} is in the future`, 422);
+      }
+      const invoiceDay = (await client.query(
+        `SELECT to_char($1::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS d`,
+        [invoice.invoice_date]
+      )).rows[0].d;
+      if (payDate < invoiceDay) {
+        throw new InvoiceError('PAYMENT_DATE_BEFORE_INVOICE', `Payment date ${payDate} is before the invoice date ${invoiceDay}`, 422);
       }
 
-      const updateQuery = `
-        UPDATE invoices
-        SET
-          amount_paid = $1,
-          status = $2,
-          payment_method = $3,
-          payment_date = $4,
-          updated_at = CURRENT_TIMESTAMP
-        WHERE id = $5 AND business_id = $6
-        RETURNING *
-      `;
+      // ---- a draft invoice is issued first (the accrual entry), in this same transaction
+      if (!invoice.issued_at) {
+        await this.issueInvoice(invoice.id, userId, businessId, client);
+        invoice = (await client.query(
+          `SELECT * FROM invoices WHERE id = $1 AND business_id = $2`,
+          [invoice.id, businessId]
+        )).rows[0];
+      }
 
-      const values = [
-        newAmountPaid,
-        newStatus,
-        paymentData.payment_method,
-        paymentData.payment_date || new Date(),
-        invoiceId,
-        businessId
-      ];
+      // ---- balance rules
+      const total = centsFromDecimal(invoice.total_amount, 'total_amount');
+      const paidBefore = centsFromDecimal(
+        (await client.query(
+          `SELECT COALESCE(SUM(amount), 0)::text AS paid
+             FROM invoice_payments WHERE invoice_id = $1 AND business_id = $2 AND status = 'recorded'`,
+          [invoice.id, businessId]
+        )).rows[0].paid,
+        'recorded payments'
+      );
+      const outstanding = total - paidBefore;
+      if (outstanding <= 0n) {
+        throw new InvoiceError('INVOICE_NO_BALANCE', `Invoice ${invoice.invoice_number} has no outstanding balance`, 409);
+      }
+      if (amount > outstanding) {
+        throw new InvoiceError(
+          'INVOICE_OVERPAYMENT',
+          `Payment ${centsToString(amount)} is more than the outstanding balance ${centsToString(outstanding)} on invoice ${invoice.invoice_number}`,
+          422
+        );
+      }
 
-      await client.query(updateQuery, values);
-      const completeUpdatedInvoice = await this.getInvoiceById(invoiceId, businessId, client);
+      // ---- the payment row, then its ledger entry
+      const amountText = centsToString(amount);
+      const paymentId = (await client.query(
+        `INSERT INTO invoice_payments (
+           business_id, invoice_id, amount, payment_method, payment_date, wallet_id,
+           idempotency_key, status, notes, created_by, reference
+         ) VALUES ($1, $2, $3::numeric, $4, $5::timestamptz, $6, $7, 'recorded', $8, $9, $10)
+         RETURNING id`,
+        [
+          businessId, invoice.id, amountText, method, paidAtIso, wallet.wallet_id,
+          idempotencyKey, paymentData.notes || null, userId, paymentData.reference || null
+        ]
+      )).rows[0].id;
 
-      // ================ ACCOUNTING INTEGRATION - NO SWALLOWING ================
-      // FIX: Removed try/catch that was silently swallowing accounting errors.
-      // A failed journal entry must fail the whole payment transaction.
-      // Previously (confirmed live 2026-09-06), a broken journal entry still      // returned 200 "paid" with zero accounting and no error surfaced anywhere.
-      if (paymentData.amount > 0) {
-        const { AccountingService } = await import('./accountingService.js');
-
-        let revenueAccount = '4100';
-        if (currentInvoice.line_items && currentInvoice.line_items.length > 0) {
-          const hasServices = currentInvoice.line_items.some(item =>
-            item.service_id || item.description?.toLowerCase().includes('service')
-          );
-          revenueAccount = hasServices ? '4200' : '4100';
-        }
-
-        // Build journal entry lines
-        const journalLines = [
-          {
-            account_code: '1110',
-            description: `Payment received for Invoice ${currentInvoice.invoice_number}`,
-            amount: paymentAmount,
-            line_type: 'debit'
-          },
-          {
-            account_code: revenueAccount,
-            description: `Revenue from Invoice ${currentInvoice.invoice_number}`,
-            amount: paymentAmount,
-            line_type: 'credit'
-          }
-        ];
-
-        // Add early payment discount line if applicable
-        if (earlyPaymentDiscount > 0) {
-          journalLines.push({
-            account_code: '4112', // Early Payment Discount account
-            description: `Early payment discount for Invoice ${currentInvoice.invoice_number}`,
-            amount: earlyPaymentDiscount,
-            line_type: 'debit'
-          });
-        }
-
-        const journalEntryData = {
+      const entry = await AccountingService.createJournalEntry(
+        {
           business_id: businessId,
-          description: `Invoice Payment${earlyPaymentDiscount > 0 ? ' with early discount' : ''}: ${currentInvoice.invoice_number}`,
-          journal_date: paymentData.payment_date || new Date(),
-          reference_type: 'invoice',
-          reference_id: invoiceId,
-          lines: journalLines
-        };
+          description: `Payment received for invoice ${invoice.invoice_number}`,
+          journal_date: payDate,
+          reference_type: 'invoice_payment',
+          reference_id: paymentId,
+          lines: [
+            {
+              account_code: wallet.account_code,
+              line_type: 'debit',
+              amount: amountText,
+              description: `Payment (${method}) for invoice ${invoice.invoice_number}`,
+              wallet_id: wallet.wallet_id
+            },
+            {
+              account_code: INVOICE_ACCOUNTS.receivable,
+              line_type: 'credit',
+              amount: amountText,
+              description: `Payment applied to invoice ${invoice.invoice_number}`
+            }
+          ]
+        },
+        userId,
+        client
+      );
 
-        // FIX: share `client` so this rolls back with the invoice update if
-        // it fails, instead of committing on its own connection. No inner
-        // try/catch — a failed journal entry must fail the whole payment,
-        // not be silently swallowed (confirmed live 2026-09-06: previously,
-        // a broken journal entry still returned 200 "paid" with zero
-        // accounting and no error surfaced anywhere).
-        await AccountingService.createJournalEntry(journalEntryData, userId, client);
+      await client.query(
+        `UPDATE invoice_payments SET journal_entry_id = $2 WHERE id = $1`,
+        [paymentId, entry.journal_entry.id]
+      );
 
-        log.info('Accounting journal entry created for invoice payment', {
-          invoiceId,
-          invoiceNumber: currentInvoice.invoice_number,
-          amount: paymentAmount,
-          earlyDiscount: earlyPaymentDiscount,
-          revenueAccount
-        });
-      }
+      // ---- the invoice: amount_paid is the sum of recorded payments; status is derived
+      const paidAfter = paidBefore + amount;
+      const newStatus = paidAfter === total ? 'paid' : 'partially_paid';
+      await client.query(
+        `UPDATE invoices
+            SET amount_paid = $2::numeric,
+                status = $3,
+                payment_method = $4,
+                payment_date = $5::timestamptz,
+                updated_at = NOW()
+          WHERE id = $1`,
+        [invoice.id, centsToString(paidAfter), newStatus, method, paidAtIso]
+      );
+
+      if (ownsTransaction) await client.query('COMMIT');
+      else await client.query('RELEASE SAVEPOINT record_payment');
+      finished = true;
+
+      const updated = await this.getInvoiceById(invoice.id, businessId, client);
 
       await auditLogger.logAction({
         businessId,
         userId,
         action: 'invoice.payment_recorded',
         resourceType: 'invoice',
-        resourceId: invoiceId,
-        oldValues: {
-          amount_paid: currentInvoice.amount_paid,
-          status: currentInvoice.status,
-          balance_due: currentInvoice.balance_due
-        },
+        resourceId: invoice.id,
+        oldValues: { amount_paid: centsToString(paidBefore), status: invoice.status },
         newValues: {
-          amount_paid: completeUpdatedInvoice.amount_paid,
-          status: completeUpdatedInvoice.status,
-          balance_due: completeUpdatedInvoice.balance_due,
-          payment_method: paymentData.payment_method,
-          early_payment_discount: earlyPaymentDiscount
+          amount_paid: centsToString(paidAfter),
+          status: newStatus,
+          payment_id: paymentId,
+          payment_amount: amountText,
+          payment_method: method,
+          wallet_id: wallet.wallet_id,
+          journal_entry_id: entry.journal_entry.id
         }
       });
 
-      await client.query('COMMIT');
-
       log.info('Invoice payment recorded', {
-        invoiceId,
-        amountPaid: paymentAmount,
-        earlyDiscount: earlyPaymentDiscount,
-        newStatus: completeUpdatedInvoice.status,
-        newBalanceDue: completeUpdatedInvoice.balance_due,
+        invoiceId: invoice.id,
+        paymentId,
+        amount: amountText,
+        newStatus,
         businessId,
         userId
       });
 
       return {
-        ...completeUpdatedInvoice,
-        early_payment_discount: earlyPaymentDiscount
+        ...updated,
+        payment: {
+          id: paymentId,
+          amount: amountText,
+          payment_method: method,
+          wallet_id: wallet.wallet_id,
+          journal_entry_id: entry.journal_entry.id,
+          payment_date: paidAtIso,
+          reference: paymentData.reference || null
+        },
+        early_payment_discount: 0,
+        idempotent_replay: false
       };
+
     } catch (error) {
-      await client.query('ROLLBACK');
-      log.error('Invoice payment recording failed', error);
+      if (!finished) {
+        try {
+          await client.query(ownsTransaction ? 'ROLLBACK' : 'ROLLBACK TO SAVEPOINT record_payment');
+        } catch (rollbackError) {
+          log.error('Invoice payment: rollback failed', rollbackError);
+        }
+      }
+      log.error('Invoice payment failed', error);
       throw error;
     } finally {
-      client.release();
+      if (ownsTransaction) client.release();
     }
   },
 

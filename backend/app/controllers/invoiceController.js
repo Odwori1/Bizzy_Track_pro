@@ -346,6 +346,14 @@ export const invoiceController = {
       let errorMessage = error.message;
       let statusCode = 500;
 
+      if (error.status && error.code) {
+        return res.status(error.status).json({
+          success: false,
+          error: error.message,
+          code: error.code
+        });
+      }
+
       if (error.message.includes('not found')) {
         statusCode = 404;
       } else if (error.message.includes('amount') || error.message.includes('payment method')) {
