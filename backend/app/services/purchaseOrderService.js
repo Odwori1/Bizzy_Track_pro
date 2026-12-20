@@ -834,9 +834,12 @@ export class PurchaseOrderService {
         ]
       );
 
+      // F88-APPLIED: release the connection taken at the top of this function
       return journalEntry;
     } catch (error) {
       throw error;
+    } finally {
+      client.release();
     }
   }
 
