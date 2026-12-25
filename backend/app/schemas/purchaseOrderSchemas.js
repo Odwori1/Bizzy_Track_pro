@@ -18,14 +18,14 @@ export const createPurchaseOrderSchema = Joi.object({
 });
 
 export const updatePurchaseOrderSchema = Joi.object({
-  status: Joi.string().valid('draft', 'sent', 'confirmed', 'received', 'cancelled').optional(),
+  status: Joi.string().valid('draft', 'sent', 'confirmed', 'partially_received', 'received', 'cancelled').optional(),
   expected_delivery_date: Joi.date().optional(),
   notes: Joi.string().max(1000).optional().allow('')
 });
 
 export const purchaseOrderQuerySchema = Joi.object({
   supplier_id: Joi.string().uuid().optional(),
-  status: Joi.string().valid('draft', 'sent', 'confirmed', 'received', 'cancelled').optional(),
+  status: Joi.string().valid('draft', 'sent', 'confirmed', 'partially_received', 'received', 'cancelled').optional(),
   start_date: Joi.date().optional(),
   end_date: Joi.date().optional(),
   page: Joi.number().integer().min(1).default(1),
@@ -41,8 +41,17 @@ export const approvePurchaseOrderSchema = Joi.object({
 }).unknown(false);
 
 export const receivePurchaseOrderSchema = Joi.object({
-  // No body needed, just ID in params
+  // No body receives everything still outstanding
+  items: Joi.array().items(Joi.object({
+    item_id: Joi.string().uuid().required(),
+    quantity: Joi.number().integer().min(1).required()
+  })).min(1).optional(),
+  idempotency_key: Joi.string().max(100).optional()
 }).unknown(false);
+
+export const cancelPurchaseOrderSchema = Joi.object({
+  reason: Joi.string().max(300).optional().allow('')
+});
 
 export const payPurchaseOrderSchema = Joi.object({
   amount: Joi.number().precision(2).min(0.01).required(),

@@ -6,6 +6,7 @@ import {
   purchaseOrderQuerySchema,
   approvePurchaseOrderSchema,
   receivePurchaseOrderSchema,
+  cancelPurchaseOrderSchema,
   payPurchaseOrderSchema,
   purchaseOrderPaymentQuerySchema
 } from '../schemas/purchaseOrderSchemas.js';
@@ -57,6 +58,13 @@ router.post(
   requirePermission('purchase_orders:receive'),
   validateRequest(receivePurchaseOrderSchema),
   purchaseOrderController.receivePurchaseOrder
+);
+
+router.post(
+  '/:id/cancel',
+  requirePermission('purchase_orders:approve'),
+  validateRequest(cancelPurchaseOrderSchema),
+  purchaseOrderController.cancelPurchaseOrder
 );
 
 router.post(

@@ -101,7 +101,7 @@ export const purchaseOrderController = {
 
       log.info('Receiving purchase order', { businessId, orderId: id, userId });
 
-      const updatedOrder = await PurchaseOrderService.receivePurchaseOrder(businessId, id, userId);
+      const updatedOrder = await PurchaseOrderService.receivePurchaseOrder(businessId, id, userId, req.body);
 
       res.json({
         success: true,
@@ -110,6 +110,23 @@ export const purchaseOrderController = {
       });
     } catch (error) {
       log.error('Purchase order receive controller error', error);
+      if (error.status && error.code) {
+        return res.status(error.status).json({ success: false, error: error.message, code: error.code });
+      }
+      next(error);
+    }
+  },
+
+  async cancelPurchaseOrder(req, res, next) {
+    try {
+      const { userId, businessId } = req.user;
+      const order = await PurchaseOrderService.cancelPurchaseOrder(businessId, req.params.id, userId, req.body?.reason);
+      res.json({ success: true, message: 'Purchase order cancelled', data: order });
+    } catch (error) {
+      log.error('Purchase order cancel controller error', error);
+      if (error.status && error.code) {
+        return res.status(error.status).json({ success: false, error: error.message, code: error.code });
+      }
       next(error);
     }
   },
