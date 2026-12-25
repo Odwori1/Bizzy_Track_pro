@@ -1,5 +1,6 @@
 // File: backend/app/routes/vendorPaymentRoutes.js
 import express from 'express';
+import { requirePermission } from '../middleware/permissions.js';
 import { VendorPaymentController } from '../controllers/vendorPaymentController.js';
 
 const router = express.Router();
@@ -30,7 +31,7 @@ router.get('/', VendorPaymentController.listPayments);
  * @desc    Create new payment
  * @access  Private
  */
-router.post('/', VendorPaymentController.createPayment);
+router.post('/', requirePermission('purchase_orders:pay'), VendorPaymentController.createPayment);
 
 /**
  * @route   GET /api/vendor-payments/:id

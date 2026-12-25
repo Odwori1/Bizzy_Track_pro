@@ -23,7 +23,10 @@ router.get('/credits', PurchaseTaxController.getTaxCreditSummary);
  * @desc    Calculate input tax for a purchase order
  * @access  Private
  */
-router.post('/calculate/:purchaseOrderId', PurchaseTaxController.calculateInputTax);
+// Disabled until purchase VAT is designed (hardcoded rates, repeat calls duplicate tax rows)
+router.post('/calculate/:purchaseOrderId', (req, res) => res.status(409).json({
+  success: false, code: 'PURCHASE_TAX_DISABLED', error: 'Purchase tax calculation is not available yet'
+}));
 
 /**
  * @route   POST /api/purchase-tax/import-duty

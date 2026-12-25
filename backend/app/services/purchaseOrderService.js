@@ -3,131 +3,116 @@ import { auditLogger } from '../utils/auditLogger.js';
 import { log } from '../utils/logger.js';
 import { AccountingService } from './accountingService.js';
 import { InventoryAccountingService } from './inventoryAccountingService.js';
+import { WalletService } from './walletService.js';
+
+// STEPP1-APPLIED
+export class PurchaseOrderError extends Error {
+  constructor(code, message, status = 422) {
+    super(message);
+    this.name = 'PurchaseOrderError';
+    this.code = code;
+    this.status = status;
+  }
+}
+const PO_PAYMENT_METHODS = { cash: 'cash', bank: 'bank_transfer', mobile_money: 'mobile_money' };
+const PO_PAYABLE_ACCOUNT = '2100';
+const toCents = (value) => Math.round(Number(value) * 100);
+const fromCents = (cents) => (cents / 100).toFixed(2);
+
+// Runs fn in its own transaction, or inside the caller's through a savepoint
+async function inTransaction(sharedClient, name, fn) {
+  const client = sharedClient || await getClient();
+  try {
+    await client.query(sharedClient ? `SAVEPOINT ${name}` : 'BEGIN');
+    try {
+      const result = await fn(client);
+      await client.query(sharedClient ? `RELEASE SAVEPOINT ${name}` : 'COMMIT');
+      return result;
+    } catch (error) {
+      await client.query(sharedClient ? `ROLLBACK TO SAVEPOINT ${name}` : 'ROLLBACK');
+      throw error;
+    }
+  } finally {
+    if (!sharedClient) client.release();
+  }
+}
 
 export class PurchaseOrderService {
   /**
-   * Generate unique PO number
+   * Next PO number for this business. The lock is held until the transaction ends.
    */
-  static async generatePONumber(businessId) {
-    const client = await getClient();
-
-    try {
-      // Get business prefix
-      const businessResult = await client.query(
-        'SELECT name FROM businesses WHERE id = $1',
-        [businessId]
-      );
-
-      let prefix = 'PO';
-      if (businessResult.rows.length > 0) {
-        prefix = businessResult.rows[0].name.substring(0, 3).toUpperCase();
-      }
-
-      // Get next sequence
-      const sequenceResult = await client.query(
-        `SELECT COALESCE(MAX(CAST(SUBSTRING(po_number FROM '[0-9]+$') AS INTEGER)), 0) + 1 as next_sequence
+  static async generatePONumber(businessId, client) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`po_number:${businessId}`]);
+    const business = await client.query('SELECT name FROM businesses WHERE id = $1', [businessId]);
+    const prefix = (business.rows[0]?.name || '').replace(/[^A-Za-z0-9]/g, '').substring(0, 3).toUpperCase() || 'PO';
+    const sequence = await client.query(
+      `SELECT COALESCE(MAX(CAST(SUBSTRING(po_number FROM '[0-9]+$') AS INTEGER)), 0) + 1 AS next
          FROM purchase_orders
-         WHERE business_id = $1 AND po_number ~ ('^' || $2 || '-[0-9]+$')`,
-        [businessId, prefix]
-      );
-
-      const nextSequence = sequenceResult.rows[0].next_sequence;
-      return `${prefix}-${String(nextSequence).padStart(6, '0')}`;
-    } finally {
-      client.release();
-    }
+        WHERE business_id = $1 AND po_number ~ ('^' || $2 || '-[0-9]+$')`,
+      [businessId, prefix]
+    );
+    return `${prefix}-${String(sequence.rows[0].next).padStart(6, '0')}`;
   }
 
   /**
-   * Create a new purchase order
+   * Create a new purchase order. Line totals are computed here, not taken from the client.
    */
-  static async createPurchaseOrder(businessId, orderData, userId) {
-    const client = await getClient();
-
-    try {
-      await client.query('BEGIN');
-
-      // Verify supplier belongs to business
-      const supplierCheck = await client.query(
-        'SELECT id FROM suppliers WHERE id = $1 AND business_id = $2',
-        [orderData.supplier_id, businessId]
-      );
-
-      if (supplierCheck.rows.length === 0) {
-        throw new Error('Supplier not found or access denied');
+  static async createPurchaseOrder(businessId, orderData, userId, sharedClient = null) {
+    const order = await inTransaction(sharedClient, 'create_po', async (client) => {
+      const supplier = await client.query(
+        'SELECT id FROM suppliers WHERE id = $1 AND business_id = $2', [orderData.supplier_id, businessId]);
+      if (supplier.rows.length === 0) {
+        throw new PurchaseOrderError('SUPPLIER_NOT_FOUND', 'Supplier not found', 404);
       }
 
-      // Generate PO number
-      const poNumber = await this.generatePONumber(businessId);
+      let totalCents = 0;
+      const lines = [];
+      for (const item of orderData.items) {
+        const lineCents = Number(item.quantity) * toCents(item.unit_cost);
+        if (item.total_cost !== undefined && toCents(item.total_cost) !== lineCents) {
+          throw new PurchaseOrderError('PO_LINE_TOTAL_MISMATCH',
+            `Line "${item.item_name}": total_cost must be ${fromCents(lineCents)}`);
+        }
+        for (const [field, table] of [['inventory_item_id', 'inventory_items'], ['product_id', 'products']]) {
+          if (!item[field]) continue;
+          const found = await client.query(
+            `SELECT 1 FROM ${table} WHERE id = $1 AND business_id = $2`, [item[field], businessId]);
+          if (found.rows.length === 0) {
+            throw new PurchaseOrderError('PO_ITEM_NOT_FOUND', `Line "${item.item_name}": unknown ${field}`, 404);
+          }
+        }
+        totalCents += lineCents;
+        lines.push({ ...item, total_cost: fromCents(lineCents) });
+      }
 
-      // Calculate total amount
-      const totalAmount = orderData.items.reduce((sum, item) => sum + parseFloat(item.total_cost), 0);
-
-      // Insert purchase order
-      const orderResult = await client.query(
+      const poNumber = await this.generatePONumber(businessId, client);
+      const inserted = await client.query(
         `INSERT INTO purchase_orders (
           business_id, supplier_id, po_number, order_date,
           expected_delivery_date, total_amount, notes, created_by
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-        RETURNING *`,
-        [
-          businessId,
-          orderData.supplier_id,
-          poNumber,
-          orderData.order_date,
-          orderData.expected_delivery_date || null,
-          totalAmount,
-          orderData.notes || '',
-          userId
-        ]
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+        [businessId, orderData.supplier_id, poNumber, orderData.order_date,
+          orderData.expected_delivery_date || null, fromCents(totalCents), orderData.notes || '', userId]
       );
-
-      const purchaseOrder = orderResult.rows[0];
-
-      // Insert purchase order items
-      for (const item of orderData.items) {
+      const created = inserted.rows[0];
+      for (const item of lines) {
         await client.query(
           `INSERT INTO purchase_order_items (
             business_id, purchase_order_id, product_id, inventory_item_id,
             item_name, quantity, unit_cost, total_cost
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-          [
-            businessId,
-            purchaseOrder.id,
-            item.product_id || null,
-            item.inventory_item_id || null,
-            item.item_name,
-            item.quantity,
-            item.unit_cost,
-            item.total_cost
-          ]
+          [businessId, created.id, item.product_id || null, item.inventory_item_id || null,
+            item.item_name, item.quantity, item.unit_cost, item.total_cost]
         );
       }
+      return created;
+    });
 
-      await auditLogger.logAction({
-        businessId,
-        userId,
-        action: 'purchase_order.created',
-        resourceType: 'purchase_order',
-        resourceId: purchaseOrder.id,
-        newValues: {
-          po_number: purchaseOrder.po_number,
-          supplier_id: purchaseOrder.supplier_id,
-          total_amount: purchaseOrder.total_amount
-        }
-      });
-
-      await client.query('COMMIT');
-
-      // Get complete purchase order with items
-      const completeOrder = await this.getPurchaseOrderById(businessId, purchaseOrder.id);
-      return completeOrder;
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
-    }
+    await auditLogger.logAction({
+      businessId, userId, action: 'purchase_order.created', resourceType: 'purchase_order', resourceId: order.id,
+      newValues: { po_number: order.po_number, supplier_id: order.supplier_id, total_amount: order.total_amount }
+    });
+    return sharedClient ? order : this.getPurchaseOrderById(businessId, order.id);
   }
 
   /**
@@ -540,307 +525,142 @@ export class PurchaseOrderService {
   }
 
   /**
-   * Pay purchase order (full or partial payment) - COMPLETELY CORRECTED VERSION
+   * Pay a received purchase order, in full or in part. One transaction: the payment row,
+   * the journal entry, the wallet movement and the order totals commit or fail together.
    */
-  static async payPurchaseOrder(businessId, orderId, paymentData, userId) {
-    const client = await getClient();
-
-    try {
-      await client.query('BEGIN');
-
-      // 1. Get order details
-      const orderResult = await client.query(
-        `SELECT * FROM purchase_orders
-         WHERE id = $1 AND business_id = $2`,
-        [orderId, businessId]
-      );
-
-      if (orderResult.rows.length === 0) {
-        throw new Error('Purchase order not found or access denied');
+  static async payPurchaseOrder(businessId, orderId, paymentData, userId, sharedClient = null) {
+    const result = await inTransaction(sharedClient, 'pay_po', async (client) => {
+      const found = await client.query(
+        `SELECT *, order_date::text AS order_day FROM purchase_orders
+          WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+        [orderId, businessId]);
+      const order = found.rows[0];
+      if (!order) throw new PurchaseOrderError('PO_NOT_FOUND', 'Purchase order not found', 404);
+      if (paymentData.supplier_id && paymentData.supplier_id !== order.supplier_id) {
+        throw new PurchaseOrderError('PO_SUPPLIER_MISMATCH', 'This supplier is not the supplier on the purchase order');
       }
 
-      const order = orderResult.rows[0];
+      const amountCents = toCents(paymentData.amount);
+      if (!(amountCents > 0)) {
+        throw new PurchaseOrderError('INVALID_PAYMENT', 'Payment amount must be greater than 0', 400);
+      }
 
-      // 2. Validate payment
+      const key = paymentData.idempotency_key || null;
+      if (key) {
+        const earlier = await client.query(
+          'SELECT * FROM vendor_payments WHERE business_id = $1 AND idempotency_key = $2', [businessId, key]);
+        const previous = earlier.rows[0];
+        if (previous) {
+          if (previous.purchase_order_id !== order.id || toCents(previous.amount) !== amountCents) {
+            throw new PurchaseOrderError('IDEMPOTENCY_KEY_REUSED', 'This idempotency key was used for another payment', 409);
+          }
+          return {
+            vendor_payment: previous,
+            journal_entry: null,
+            order_update: { paid_amount: order.paid_amount, payment_status: order.payment_status },
+            idempotent_replay: true
+          };
+        }
+      }
+
       if (order.status !== 'received') {
-        throw new Error('Can only pay received purchase orders');
+        throw new PurchaseOrderError('PO_NOT_RECEIVED', 'Only a received purchase order can be paid', 409);
+      }
+      const method = paymentData.payment_method;
+      if (!PO_PAYMENT_METHODS[method]) {
+        throw new PurchaseOrderError('PO_METHOD_NOT_A_PAYMENT',
+          'Choose cash, bank or mobile_money. An unpaid order is already in accounts payable.');
+      }
+      const paidCents = toCents(order.paid_amount || 0);
+      const totalCents = toCents(order.total_amount);
+      if (amountCents > totalCents - paidCents) {
+        throw new PurchaseOrderError('PO_OVERPAYMENT',
+          `Payment exceeds the remaining balance of ${fromCents(totalCents - paidCents)}`);
       }
 
-      const paymentAmount = parseFloat(paymentData.amount);
-      if (paymentAmount <= 0) {
-        throw new Error('Payment amount must be greater than 0');
+      const todayResult = await client.query(
+        `SELECT LEAST((now() AT TIME ZONE COALESCE(timezone, 'UTC'))::date, CURRENT_DATE)::text AS today
+           FROM businesses WHERE id = $1`, [businessId]);
+      const today = todayResult.rows[0].today;
+      const given = paymentData.payment_date;
+      const day = !given ? today : (given instanceof Date ? given.toISOString() : String(given)).slice(0, 10);
+      if (day > today) throw new PurchaseOrderError('PAYMENT_DATE_IN_FUTURE', 'Payment date cannot be in the future');
+      if (day < order.order_day) {
+        throw new PurchaseOrderError('PAYMENT_DATE_BEFORE_ORDER', 'Payment date is before the order date');
       }
 
-      const alreadyPaid = parseFloat(order.paid_amount || 0);
-      const remainingBalance = parseFloat(order.total_amount) - alreadyPaid;
-
-      if (paymentAmount > remainingBalance) {
-        throw new Error(`Payment amount (${paymentAmount}) exceeds remaining balance (${remainingBalance})`);
+      const wallet = await WalletService.resolvePaymentWallet(
+        client, businessId, PO_PAYMENT_METHODS[method], paymentData.wallet_id || null);
+      const locked = await client.query(
+        'SELECT current_balance FROM money_wallets WHERE id = $1 AND business_id = $2 FOR UPDATE',
+        [wallet.wallet_id, businessId]);
+      // Same policy as inventory purchases: cash and mobile money cannot go negative
+      if (method !== 'bank' && toCents(locked.rows[0].current_balance) < amountCents) {
+        throw new PurchaseOrderError('INSUFFICIENT_WALLET_BALANCE',
+          `${wallet.wallet_name} only has ${locked.rows[0].current_balance} available`);
       }
 
-      // vendor_payments.payment_number is NOT NULL with no default — this
-      // INSERT never included it, so payPurchaseOrder() has been throwing
-      // a constraint violation on every call, platform-wide, unconditionally
-      // (confirmed: 0 rows ever existed in vendor_payments before this fix).
-      // Generator mirrors the already-correct, working pattern in
-      // VendorPaymentService.createPayment() — a separate, unused
-      // implementation of the same feature discovered while diagnosing this.
-      const paymentYear = new Date().getFullYear();
-      const paymentMonth = String(new Date().getMonth() + 1).padStart(2, '0');
-      const paymentSeqResult = await client.query(
-        `SELECT COUNT(*) + 1 as seq
-         FROM vendor_payments
-         WHERE business_id = $1
-           AND EXTRACT(YEAR FROM created_at) = $2
-           AND EXTRACT(MONTH FROM created_at) = $3`,
-        [businessId, paymentYear, paymentMonth]
-      );
-      const paymentNumber = `PAY-${paymentYear}-${paymentMonth}-${String(paymentSeqResult.rows[0].seq).padStart(4, '0')}`;
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`payment_number:${businessId}`]);
+      const prefix = `PAY-${today.slice(0, 7)}-`;
+      const sequence = await client.query(
+        `SELECT COALESCE(MAX(CAST(SUBSTRING(payment_number FROM '[0-9]+$') AS INTEGER)), 0) + 1 AS next
+           FROM vendor_payments WHERE business_id = $1 AND payment_number LIKE $2`,
+        [businessId, `${prefix}%`]);
+      const paymentNumber = prefix + String(sequence.rows[0].next).padStart(4, '0');
 
-      // 3. Create vendor payment FIRST
-      const paymentResult = await client.query(
+      const inserted = await client.query(
         `INSERT INTO vendor_payments (
-          business_id, purchase_order_id, supplier_id,
-          payment_date, amount, payment_method, wallet_id,
-          reference_number, payment_number, notes, created_by
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-        RETURNING *`,
-        [
-          businessId,
-          orderId,
-          order.supplier_id,
-          paymentData.payment_date || new Date(),
-          paymentAmount,
-          paymentData.payment_method,
-          paymentData.wallet_id,
-          paymentData.reference_number,
-          paymentNumber,
-          paymentData.notes || '',
-          userId
+          business_id, purchase_order_id, supplier_id, payment_date, amount, payment_method,
+          wallet_id, reference_number, payment_number, notes, created_by, idempotency_key
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
+        [businessId, order.id, order.supplier_id, day, fromCents(amountCents), method,
+          wallet.wallet_id, paymentData.reference_number || null, paymentNumber,
+          paymentData.notes || '', userId, key]);
+      const payment = inserted.rows[0];
+
+      const journal = await AccountingService.createJournalEntry({
+        business_id: businessId,
+        description: `Payment for PO ${order.po_number}`,
+        journal_date: day,
+        reference_type: 'vendor_payment',
+        reference_id: payment.id,
+        lines: [
+          { account_code: PO_PAYABLE_ACCOUNT, line_type: 'debit', amount: fromCents(amountCents),
+            description: `Reduction in AP for PO ${order.po_number}` },
+          { account_code: wallet.account_code, line_type: 'credit', amount: fromCents(amountCents),
+            wallet_id: wallet.wallet_id, description: `Payment for PO ${order.po_number} via ${method}` }
         ]
-      );
+      }, userId, client);
 
-      const vendorPayment = paymentResult.rows[0];
+      await client.query('UPDATE vendor_payments SET journal_entry_id = $1 WHERE id = $2',
+        [journal.journal_entry.id, payment.id]);
+      payment.journal_entry_id = journal.journal_entry.id;
 
-      // 4. Create journal entry for payment (WITH VENDOR PAYMENT ID)
-      const journalEntry = await this.createPaymentJournalEntry(
-        businessId,
-        order,
-        paymentData,
-        userId,
-        vendorPayment.id  // Pass vendor payment ID here
-      );
-
-      // 5. Update vendor payment with journal entry ID
-      await client.query(
-        `UPDATE vendor_payments SET journal_entry_id = $1 WHERE id = $2`,
-        [journalEntry.id, vendorPayment.id]
-      );
-
-      // 6. Update purchase order paid amount and payment status
-      const newPaidAmount = alreadyPaid + paymentAmount;
-      const newPaymentStatus = newPaidAmount >= parseFloat(order.total_amount)
-        ? 'paid'
-        : (newPaidAmount > 0 ? 'partial' : 'unpaid');
-
+      const newPaid = paidCents + amountCents;
+      const newStatus = newPaid >= totalCents ? 'paid' : 'partial';
       await client.query(
         `UPDATE purchase_orders
-         SET paid_amount = $1,
-             payment_status = $2,
-             payment_method = COALESCE($3, payment_method),
-             last_payment_date = NOW(),
-             updated_at = NOW()
-         WHERE id = $4 AND business_id = $5`,
-        [
-          newPaidAmount,
-          newPaymentStatus,
-          paymentData.payment_method,
-          orderId,
-          businessId
-        ]
-      );
-
-      // 7. Handle wallet payments - CORRECTED: NO manual wallet updates!
-      if (paymentData.payment_method !== 'accounts_payable' && paymentData.wallet_id) {
-        // ✅ The UPDATED trigger sync_wallet_balance_from_journal() will handle everything:
-        // 1. Creating the wallet transaction when journal entry lines are inserted
-        // 2. Updating the wallet balance automatically
-        // 3. Setting the correct reference_type and reference_id from journal entry
-
-        // We only need to verify the wallet exists
-        const walletCheck = await client.query(
-          `SELECT id, current_balance FROM money_wallets
-           WHERE id = $1 AND business_id = $2`,
-          [paymentData.wallet_id, businessId]
-        );
-
-        if (walletCheck.rows.length === 0) {
-          throw new Error('Wallet not found or access denied');
-        }
-
-        // Optional logging for debugging
-        log.info(`Payment will use wallet: ${paymentData.wallet_id}, Current balance: ${walletCheck.rows[0].current_balance}`);
-
-        // ⚠️ NO manual wallet balance update!
-        // ⚠️ NO manual wallet transaction creation!
-        // The trigger will fire when journal entry lines are inserted in createPaymentJournalEntry()
-        // It will create ONE wallet transaction with proper references
-      }
-
-      await auditLogger.logAction({
-        businessId,
-        userId,
-        action: 'purchase_order.paid',
-        resourceType: 'vendor_payment',
-        resourceId: vendorPayment.id,
-        newValues: {
-          purchase_order_id: orderId,
-          amount: paymentAmount,
-          payment_method: paymentData.payment_method,
-          paid_amount: newPaidAmount,
-          payment_status: newPaymentStatus
-        }
-      });
-
-      await client.query('COMMIT');
+            SET paid_amount = $1, payment_status = $2, payment_method = $3,
+                last_payment_date = NOW(), updated_at = NOW()
+          WHERE id = $4 AND business_id = $5`,
+        [fromCents(newPaid), newStatus, method, order.id, businessId]);
 
       return {
-        vendor_payment: vendorPayment,
-        journal_entry: journalEntry,
-        order_update: {
-          paid_amount: newPaidAmount,
-          payment_status: newPaymentStatus,
-          last_payment_date: new Date()
-        }
+        vendor_payment: payment,
+        journal_entry: journal.journal_entry,
+        order_update: { paid_amount: fromCents(newPaid), payment_status: newStatus },
+        idempotent_replay: false
       };
+    });
 
-    } catch (error) {
-      await client.query('ROLLBACK');
-      log.error('Payment processing error:', error);
-      throw error;
-    } finally {
-      client.release();
+    if (!result.idempotent_replay) {
+      await auditLogger.logAction({
+        businessId, userId, action: 'purchase_order.paid', resourceType: 'vendor_payment',
+        resourceId: result.vendor_payment.id,
+        newValues: { purchase_order_id: orderId, amount: result.vendor_payment.amount, ...result.order_update }
+      });
     }
-  }
-
-  /**
-   * Create journal entry for payment
-   */
-  static async createPaymentJournalEntry(businessId, order, paymentData, userId, vendorPaymentId) {
-    const client = await getClient();
-
-    try {
-      // Get account IDs
-      const apAccountResult = await client.query(
-        `SELECT id FROM chart_of_accounts
-         WHERE business_id = $1 AND account_code = '2100'`,
-        [businessId]
-      );
-
-      if (apAccountResult.rows.length === 0) {
-        throw new Error('Accounts Payable account (2100) not found');
-      }
-      const apAccountId = apAccountResult.rows[0].id;
-
-      let creditAccountId;
-      if (paymentData.payment_method === 'accounts_payable') {
-        // If paying with AP, we're just transferring between AP accounts
-        creditAccountId = apAccountId;
-      } else {
-        // Get the appropriate payment account
-        let accountCode;
-        switch (paymentData.payment_method) {
-          case 'cash': accountCode = '1110'; break;
-          case 'bank': accountCode = '1120'; break;
-          case 'mobile_money': accountCode = '1130'; break;
-          default: throw new Error(`Unsupported payment method: ${paymentData.payment_method}`);
-        }
-
-        const paymentAccountResult = await client.query(
-          `SELECT id FROM chart_of_accounts
-           WHERE business_id = $1 AND account_code = $2`,
-          [businessId, accountCode]
-        );
-
-        if (paymentAccountResult.rows.length === 0) {
-          throw new Error(`${paymentData.payment_method} account (${accountCode}) not found`);
-        }
-        creditAccountId = paymentAccountResult.rows[0].id;
-      }
-
-      // Create new journal entry with VENDOR PAYMENT ID as reference
-      const journalResult = await client.query(
-        `INSERT INTO journal_entries (
-          business_id, journal_date, reference_number,
-          reference_type, reference_id, description,
-          total_amount, created_by, posted_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING *`,
-        [
-          businessId,
-          paymentData.payment_date || new Date(),
-          `PAY-${order.po_number}-${Date.now()}`,
-          'vendor_payment',
-          vendorPaymentId, // Use VENDOR PAYMENT ID here
-          `Payment for PO ${order.po_number} - ${paymentData.notes || ''}`,
-          paymentData.amount,
-          userId,
-          new Date()
-        ]
-      );
-
-      const journalEntry = journalResult.rows[0];
-
-      // Create journal entry lines
-      // Line 1: Debit Accounts Payable
-      await client.query(
-        `INSERT INTO journal_entry_lines (
-          business_id, journal_entry_id, account_id,
-          line_type, amount, description
-        ) VALUES ($1, $2, $3, $4, $5, $6)`,
-        [
-          businessId,
-          journalEntry.id,
-          apAccountId,
-          'debit',
-          paymentData.amount,
-          `Reduction in AP for PO ${order.po_number}`
-        ]
-      );
-
-      // Line 2: Credit Payment Account
-      // FIXED (Migration 1522): now carries wallet_id explicitly. This is
-      // the exact line that caused the confirmed cross-wallet corruption
-      // (Part 2.4, v25.0 audit): paymentData.wallet_id was validated to
-      // exist earlier in payPurchaseOrder() but never made it onto the
-      // journal line itself, so the trigger had to guess between wallets
-      // sharing the same gl_account_id — and guessed wrong in a live test.
-      // accounts_payable payments never carry a wallet (there's no real
-      // wallet on the other side of an AP-to-AP transfer), so wallet_id
-      // stays NULL for that method.
-      await client.query(
-        `INSERT INTO journal_entry_lines (
-          business_id, journal_entry_id, account_id,
-          line_type, amount, description, wallet_id
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [
-          businessId,
-          journalEntry.id,
-          creditAccountId,
-          'credit',
-          paymentData.amount,
-          `Payment made for PO ${order.po_number} via ${paymentData.payment_method}`,
-          paymentData.payment_method !== 'accounts_payable' ? (paymentData.wallet_id || null) : null
-        ]
-      );
-
-      // F88-APPLIED: release the connection taken at the top of this function
-      return journalEntry;
-    } catch (error) {
-      throw error;
-    } finally {
-      client.release();
-    }
+    return result;
   }
 
   /**

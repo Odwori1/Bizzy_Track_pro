@@ -32,7 +32,9 @@ export class VendorPaymentController {
         amount,
         payment_method,
         reference_number,
-        notes
+        notes,
+        wallet_id,
+        idempotency_key
       } = req.body;
 
       // Validate required fields
@@ -57,7 +59,9 @@ export class VendorPaymentController {
         amount,
         payment_method,
         reference_number,
-        notes
+        notes,
+        wallet_id,
+        idempotency_key
       }, businessId, userId);
 
       // Log audit trail
@@ -82,6 +86,9 @@ export class VendorPaymentController {
 
     } catch (error) {
       log.error('Create vendor payment controller error:', error);
+      if (error.status && error.code) {
+        return res.status(error.status).json({ success: false, error: error.message, code: error.code });
+      }
       return res.status(500).json({
         success: false,
         message: 'Failed to create payment',

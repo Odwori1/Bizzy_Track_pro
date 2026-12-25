@@ -53,7 +53,8 @@ export const payPurchaseOrderSchema = Joi.object({
     otherwise: Joi.optional()
   }),
   payment_date: Joi.date().optional(),
-  reference_number: Joi.string().max(100).optional(),
+  reference_number: Joi.string().max(100).optional().allow(''),
+  idempotency_key: Joi.string().max(100).optional(),
   notes: Joi.string().max(1000).optional().allow('')
 });
 

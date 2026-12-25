@@ -19,6 +19,9 @@ export const purchaseOrderController = {
       });
     } catch (error) {
       log.error('Purchase order creation controller error', error);
+      if (error.status && error.code) {
+        return res.status(error.status).json({ success: false, error: error.message, code: error.code });
+      }
       next(error);
     }
   },
@@ -129,6 +132,9 @@ export const purchaseOrderController = {
       });
     } catch (error) {
       log.error('Purchase order payment controller error', error);
+      if (error.status && error.code) {
+        return res.status(error.status).json({ success: false, error: error.message, code: error.code });
+      }
       next(error);
     }
   },
