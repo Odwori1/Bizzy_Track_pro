@@ -76,6 +76,9 @@ export interface UpdateInvoiceStatusData {
 export interface RecordPaymentData {
   amount: number;
   payment_method: string;
+  reference?: string;
+  wallet_id?: string;
+  idempotency_key?: string;
 }
 
 export interface InvoiceFilters {

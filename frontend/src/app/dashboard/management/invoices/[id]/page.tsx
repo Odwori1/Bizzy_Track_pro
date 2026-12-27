@@ -8,6 +8,19 @@ import { Button } from '@/components/ui/Button';
 import { Card, CardHeader, CardContent } from '@/components/ui/Card';
 import { Loading } from '@/components/ui/Loading';
 import { useCurrency } from '@/lib/currency';
+import { apiClient } from '@/lib/api';
+
+// STEPU1: the wallet types each payment method can be received into
+const WALLET_TYPES: Record<string, string[]> = {
+  cash: ['cash', 'cash_drawer', 'petty_cash', 'safe'],
+  bank_transfer: ['bank', 'bank_account', 'savings'],
+  cheque: ['bank', 'bank_account', 'savings'],
+  mobile_money: ['mobile_money', 'digital_wallet'],
+  credit_card: ['bank', 'bank_account', 'savings', 'mobile_money', 'digital_wallet'],
+  other: ['cash', 'cash_drawer', 'petty_cash', 'safe', 'bank', 'bank_account', 'savings', 'mobile_money', 'digital_wallet']
+};
+type PayWallet = { id: string; name: string; wallet_type: string; is_active: boolean };
+const newPaymentKey = () => `pay-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 const statusColors = {
   draft: 'bg-gray-100 text-gray-800',
@@ -15,7 +28,7 @@ const statusColors = {
   paid: 'bg-green-100 text-green-800',
   overdue: 'bg-red-100 text-red-800',
   cancelled: 'bg-orange-100 text-orange-800',
-  partial: 'bg-yellow-100 text-yellow-800',
+  partially_paid: 'bg-yellow-100 text-yellow-800',
 };
 
 interface Invoice {
@@ -80,6 +93,20 @@ export default function InvoiceDetailPage() {
   const [paymentAmount, setPaymentAmount] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('cash');
   const [paymentReference, setPaymentReference] = useState('');
+  const [wallets, setWallets] = useState<PayWallet[]>([]);
+  const [walletId, setWalletId] = useState('');
+  const [paymentKey, setPaymentKey] = useState(newPaymentKey);
+
+  useEffect(() => {
+    apiClient.get<PayWallet[]>('/wallets', { is_active: true })
+      .then((list) => setWallets(Array.isArray(list) ? list : []))
+      .catch((err) => console.error('Failed to load wallets:', err));
+  }, []);
+
+  const walletChoices = wallets.filter((w) => w.is_active && WALLET_TYPES[paymentMethod]?.includes(w.wallet_type));
+  const selectedWallet = walletChoices.some((w) => w.id === walletId)
+    ? walletId
+    : walletChoices.length === 1 ? walletChoices[0].id : '';
   const [updating, setUpdating] = useState(false);
   const [invoice, setInvoice] = useState<Invoice | null>(null);
   const [showConsolidatedDetails, setShowConsolidatedDetails] = useState(false);
@@ -204,8 +231,11 @@ export default function InvoiceDetailPage() {
       await recordPayment(invoiceId, {
         amount: parseFloat(paymentAmount),
         payment_method: paymentMethod,
-        reference: paymentReference || undefined
+        reference: paymentReference || undefined,
+        wallet_id: selectedWallet || undefined,
+        idempotency_key: paymentKey
       });
+      setPaymentKey(newPaymentKey());
       setPaymentAmount('');
       setPaymentReference('');
       await loadInvoice();
@@ -479,7 +509,7 @@ export default function InvoiceDetailPage() {
             </div>
 
             {/* Record Payment Form */}
-            {parseFloat(invoice.balance_due.toString()) > 0 && (
+            {invoice.status !== 'cancelled' && parseFloat(invoice.balance_due.toString()) > 0 && (
               <form onSubmit={handleRecordPayment} className="space-y-3 pt-4 border-t">
                 <h3 className="font-medium text-gray-900">Record Payment</h3>
 
@@ -511,12 +541,33 @@ export default function InvoiceDetailPage() {
                     disabled={updating}
                   >
                     <option value="cash">Cash</option>
-                    <option value="card">Credit Card</option>
+                    <option value="mobile_money">Mobile Money</option>
                     <option value="bank_transfer">Bank Transfer</option>
-                    <option value="check">Check</option>
-                    <option value="digital">Digital Payment</option>
+                    <option value="credit_card">Credit Card</option>
+                    <option value="cheque">Cheque</option>
+                    <option value="other">Other</option>
                   </select>
                 </div>
+
+                {walletChoices.length > 0 && (
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">
+                      Received into
+                    </label>
+                    <select
+                      value={selectedWallet}
+                      onChange={(e) => setWalletId(e.target.value)}
+                      className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      required
+                      disabled={updating}
+                    >
+                      <option value="">Choose a wallet</option>
+                      {walletChoices.map((w) => (
+                        <option key={w.id} value={w.id}>{w.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
 
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-1">

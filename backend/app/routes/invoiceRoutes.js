@@ -77,7 +77,7 @@ router.get('/consolidated/:id', requirePermission('invoice:read'), async (req, r
       FROM invoices i
       LEFT JOIN jobs j ON i.job_id = j.id
       LEFT JOIN services s ON j.service_id = s.id
-      LEFT JOIN customers c ON j.customer_id = c.id
+      LEFT JOIN customers c ON i.customer_id = c.id
       WHERE i.id = $1 AND i.business_id = $2
     `, [id, businessId]);
 
@@ -112,8 +112,8 @@ router.get('/consolidated/:id', requirePermission('invoice:read'), async (req, r
         notes,
         created_at,
         created_by
-      FROM payments
-      WHERE invoice_id = $1
+      FROM invoice_payments
+      WHERE invoice_id = $1 AND status = 'recorded'
       ORDER BY created_at DESC
     `, [id]);
 

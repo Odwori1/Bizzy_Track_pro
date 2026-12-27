@@ -17,3 +17,4 @@ and keep their rows: use a test business only. Restart the API after applying a 
 ## Still open
 Purchase VAT, supplier and customer refunds, VAT return, dashboards, tax posting repair,
 database guards, reconciliation script, screens review, proof on a second business.
+- U1: invoice payment form (methods, wallet choice), payment history on the invoice screen
