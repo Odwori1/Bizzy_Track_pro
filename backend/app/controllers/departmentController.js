@@ -41,7 +41,7 @@ export const departmentController = {
 
       const filters = {};
       if (department_type) filters.department_type = department_type;
-      if (is_active !== undefined) filters.is_active = is_active === 'true';
+      if (is_active !== undefined) filters.is_active = String(is_active) === 'true';
       if (page) filters.page = parseInt(page);
       if (limit) filters.limit = parseInt(limit);
 

@@ -65,13 +65,13 @@ export const productController = {
 
       const filters = {};
       if (category_id) filters.category_id = category_id;
-      if (is_active !== undefined) filters.is_active = is_active === 'true';
-      if (low_stock !== undefined) filters.low_stock = low_stock === 'true';
-      if (has_variants !== undefined) filters.has_variants = has_variants === 'true';
+      if (is_active !== undefined) filters.is_active = String(is_active) === 'true';
+      if (low_stock !== undefined) filters.low_stock = String(low_stock) === 'true';
+      if (has_variants !== undefined) filters.has_variants = String(has_variants) === 'true';
       if (search) filters.search = search;
       if (page) filters.page = parseInt(page);
       if (limit) filters.limit = parseInt(limit);
-      if (synced_only !== undefined) filters.synced_only = synced_only === 'true';
+      if (synced_only !== undefined) filters.synced_only = String(synced_only) === 'true';
 
       const products = await ProductService.getProducts(businessId, filters);
 

@@ -39,9 +39,9 @@ export const seasonalPricingController = {
       });
 
       const rules = await SeasonalPricingService.getSeasonalPricingRules(businessId, {
-        activeOnly: active_only === 'true',
-        upcoming: upcoming === 'true',
-        current: current === 'true'
+        activeOnly: String(active_only) === 'true',
+        upcoming: String(upcoming) === 'true',
+        current: String(current) === 'true'
       });
 
       res.json({

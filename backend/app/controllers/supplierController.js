@@ -30,7 +30,7 @@ export const supplierController = {
       const { is_active, search, page, limit } = req.query;
 
       const filters = {};
-      if (is_active !== undefined) filters.is_active = is_active === 'true';
+      if (is_active !== undefined) filters.is_active = String(is_active) === 'true';
       if (search) filters.search = search;
       if (page) filters.page = parseInt(page);
       if (limit) filters.limit = parseInt(limit);

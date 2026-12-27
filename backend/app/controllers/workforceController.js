@@ -43,7 +43,7 @@ export const workforceController = {
       const filters = {};
       if (department_id) filters.department_id = department_id;
       if (employment_type) filters.employment_type = employment_type;
-      if (is_active !== undefined) filters.is_active = is_active === 'true';
+      if (is_active !== undefined) filters.is_active = String(is_active) === 'true';
       if (page) filters.page = parseInt(page);
       if (limit) filters.limit = parseInt(limit);
 

@@ -161,7 +161,7 @@ export const walletController = {
 
       const filters = {};
       if (wallet_type) filters.wallet_type = wallet_type;
-      if (is_active !== undefined) filters.is_active = is_active === 'true';
+      if (is_active !== undefined) filters.is_active = String(is_active) === 'true';
 
       const wallets = await WalletService.getWallets(businessId, filters);
 
