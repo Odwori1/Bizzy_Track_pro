@@ -383,16 +383,6 @@ export default function InvoiceDetailPage() {
                 {updating ? 'Updating...' : 'Mark as Sent'}
               </Button>
             )}
-            {(invoice.status === 'sent' || invoice.status === 'partial') && (
-              <Button
-                onClick={() => handleStatusUpdate('paid')}
-                variant="primary"
-                size="sm"
-                disabled={updating}
-              >
-                {updating ? 'Updating...' : 'Mark as Fully Paid'}
-              </Button>
-            )}
             {(invoice.status === 'draft' || invoice.status === 'sent') && (
               <Button
                 onClick={() => handleStatusUpdate('cancelled')}
