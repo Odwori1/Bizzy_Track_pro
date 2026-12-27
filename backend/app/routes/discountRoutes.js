@@ -9,6 +9,7 @@ import { DiscountController } from '../controllers/discountController.js';
 import { validateAccountingRequest } from '../middleware/accountingValidation.js';
 import { DiscountSchemas } from '../schemas/discountSchemas.js';
 import { authenticate } from '../middleware/auth.js';
+import { requirePermission } from '../middleware/permissions.js';
 
 const router = express.Router();
 
@@ -575,6 +576,7 @@ router.get(
  */
 router.post(
     '/approvals/:id/approve',
+    requirePermission('discount:approve'),
     validateAccountingRequest(DiscountSchemas.approvalDecisionSchema),
     DiscountController.approveDiscount
 );
@@ -586,6 +588,7 @@ router.post(
  */
 router.post(
     '/approvals/:id/reject',
+    requirePermission('discount:approve'),
     validateAccountingRequest(DiscountSchemas.approvalDecisionSchema),
     DiscountController.rejectDiscount
 );

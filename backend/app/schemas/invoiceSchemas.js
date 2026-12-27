@@ -232,6 +232,9 @@ export const recordPaymentSchema = Joi.object({
       'any.required': 'Payment method is required'
     }),
   payment_date: Joi.date().iso().default(() => new Date().toISOString()),
+  wallet_id: Joi.string().uuid().optional(),
+  idempotency_key: Joi.string().max(100).optional(),
+  reference: Joi.string().max(100).allow('').optional(),
   notes: Joi.string().allow('').optional()
 });
 
@@ -246,4 +249,8 @@ export const updateStatusSchema = Joi.object({
       'any.only': 'Status must be one of: draft, sent, partially_paid, paid, overdue, cancelled',
       'any.required': 'Status is required'
     })
+});
+
+export const cancelInvoiceSchema = Joi.object({
+  reason: Joi.string().max(300).allow('').optional()
 });

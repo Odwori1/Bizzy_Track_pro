@@ -10,6 +10,7 @@ import { DiscountAllocationService } from '../services/discountAllocationService
 import { DiscountAccountingService } from '../services/discountAccountingService.js';
 import { auditLogger } from '../utils/auditLogger.js';
 import { log } from '../utils/logger.js';
+import { invoiceService } from '../services/invoiceService.js';
 import { getClient } from '../utils/database.js';
 
 /**
@@ -2139,11 +2140,9 @@ export class DiscountController {
                 approvalId: id
             });
 
-            const result = await DiscountRuleEngine.processApproval(
-                id,
-                'APPROVE',
-                approverId
-            );
+            const result = await invoiceService.isInvoiceApproval(id, businessId)
+                ? await invoiceService.approveInvoiceDiscount(id, approverId, businessId, req.body.reason)
+                : await DiscountRuleEngine.processApproval(id, 'APPROVE', approverId);
 
             return res.json({
                 success: true,
@@ -2153,6 +2152,9 @@ export class DiscountController {
 
         } catch (error) {
             log.error('Error approving discount:', error);
+            if (error.status && error.code) {
+                return res.status(error.status).json({ success: false, message: error.message, code: error.code });
+            }
             return res.status(500).json({
                 success: false,
                 message: 'Failed to approve discount',
@@ -2193,12 +2195,9 @@ export class DiscountController {
                 reason
             });
 
-            const result = await DiscountRuleEngine.processApproval(
-                id,
-                'REJECT',
-                approverId,
-                reason
-            );
+            const result = await invoiceService.isInvoiceApproval(id, businessId)
+                ? await invoiceService.rejectInvoiceDiscount(id, approverId, businessId, reason)
+                : await DiscountRuleEngine.processApproval(id, 'REJECT', approverId, reason);
 
             return res.json({
                 success: true,
@@ -2208,6 +2207,9 @@ export class DiscountController {
 
         } catch (error) {
             log.error('Error rejecting discount:', error);
+            if (error.status && error.code) {
+                return res.status(error.status).json({ success: false, message: error.message, code: error.code });
+            }
             return res.status(500).json({
                 success: false,
                 message: 'Failed to reject discount',

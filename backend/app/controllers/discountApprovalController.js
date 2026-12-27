@@ -1,5 +1,6 @@
 import { DiscountApprovalService } from '../services/discountApprovalService.js';
 import { log } from '../utils/logger.js';
+import { invoiceService } from '../services/invoiceService.js';
 
 export const discountApprovalController = {
   async create(req, res, next) {
@@ -101,12 +102,13 @@ export const discountApprovalController = {
         newStatus: updateData.status
       });
 
-      const updatedApproval = await DiscountApprovalService.updateApprovalStatus(
-        businessId,
-        id,
-        updateData,
-        userId
-      );
+      let updatedApproval;
+      if (await invoiceService.isInvoiceApproval(id, businessId)) {
+        const decide = updateData.status === 'approved' ? 'approveInvoiceDiscount' : 'rejectInvoiceDiscount';
+        updatedApproval = await invoiceService[decide](id, userId, businessId, updateData.approval_notes);
+      } else {
+        updatedApproval = await DiscountApprovalService.updateApprovalStatus(businessId, id, updateData, userId);
+      }
 
       if (!updatedApproval) {
         return res.status(404).json({
@@ -123,6 +125,9 @@ export const discountApprovalController = {
 
     } catch (error) {
       log.error('Discount approval status update controller error', error);
+      if (error.status && error.code) {
+        return res.status(error.status).json({ success: false, message: error.message, code: error.code });
+      }
       next(error);
     }
   },

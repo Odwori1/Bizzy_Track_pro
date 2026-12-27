@@ -6,7 +6,8 @@ import { requirePermission } from '../middleware/permissions.js';
 import {
   createInvoiceSchema,
   updateInvoiceSchema,
-  recordPaymentSchema
+  recordPaymentSchema,
+  cancelInvoiceSchema
 } from '../schemas/invoiceSchemas.js';
 import { getClient } from '../utils/database.js';
 import { requireAccountingSetup } from '../middleware/accountingSetup.js';
@@ -185,15 +186,21 @@ router.post(
 router.patch(
   '/:id/status',
   requirePermission('invoice:update'),
+  requireAccountingSetup(),
   invoiceController.updateStatus
 );
 
 // POST /api/invoices/:id/payment - Record invoice payment (requires invoice:update permission - FIXED)
 router.post(
   '/:id/payment',
-  requirePermission('invoice:update'), // Changed from invoice:payment:record to invoice:update
+  requirePermission('invoice:update'),
+  requireAccountingSetup(),
   validateRequest(recordPaymentSchema),
   invoiceController.recordPayment
 );
+
+router.post('/:id/issue', requirePermission('invoice:update'), requireAccountingSetup(), invoiceController.issue);
+router.post('/:id/cancel', requirePermission('invoice:update'), requireAccountingSetup(),
+  validateRequest(cancelInvoiceSchema), invoiceController.cancel);
 
 export default router;

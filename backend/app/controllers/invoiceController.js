@@ -2,6 +2,16 @@ import { invoiceService } from '../services/invoiceService.js';
 import { businessService } from '../services/businessService.js';
 import { log } from '../utils/logger.js';
 
+function sendInvoiceError(res, error) {
+  if (error.status && error.code) {
+    return res.status(error.status).json({ success: false, error: error.message, code: error.code });
+  }
+  if (error.message?.startsWith('INVOICE_STATE_VIOLATION')) {
+    return res.status(409).json({ success: false, error: error.message, code: 'INVOICE_STATE_VIOLATION' });
+  }
+  return res.status(500).json({ success: false, error: 'Internal server error' });
+}
+
 /**
  * PRODUCTION-READY INVOICE CONTROLLER
  *
@@ -367,6 +377,32 @@ export const invoiceController = {
     }
   },
 
+  async issue(req, res) {
+    try {
+      const { userId, businessId } = req.user;
+      const invoice = await invoiceService.issueInvoice(req.params.id, userId, businessId);
+      const business = await businessService.getBusinessProfile(businessId);
+      res.json({ success: true, message: 'Invoice issued',
+        data: await invoiceService.formatInvoiceForDisplay(invoice, business) });
+    } catch (error) {
+      log.error('Invoice issue controller error', { error: error.message });
+      sendInvoiceError(res, error);
+    }
+  },
+
+  async cancel(req, res) {
+    try {
+      const { userId, businessId } = req.user;
+      const invoice = await invoiceService.cancelInvoice(req.params.id, userId, businessId, req.body?.reason || null);
+      const business = await businessService.getBusinessProfile(businessId);
+      res.json({ success: true, message: 'Invoice cancelled',
+        data: await invoiceService.formatInvoiceForDisplay(invoice, business) });
+    } catch (error) {
+      log.error('Invoice cancel controller error', { error: error.message });
+      sendInvoiceError(res, error);
+    }
+  },
+
   async updateStatus(req, res, next) {
     try {
       const { id } = req.params;
@@ -421,6 +457,8 @@ export const invoiceController = {
       });
 
     } catch (error) {
+      if (error.status && error.code) return sendInvoiceError(res, error);
+      if (error.message?.startsWith('INVOICE_STATE_VIOLATION')) return sendInvoiceError(res, error);
       log.error('Invoice status update controller error', {
         error: error.message,
         stack: error.stack,
